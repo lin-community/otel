@@ -101,6 +101,9 @@ fun OtlpHexDigitAny(b: U8) -> I64 {
 	-1
 }
 
+/// Maximum accepted HTTP chunk size (16 MiB); larger chunks are rejected as malformed.
+const MAX_OTLP_CHUNK_SIZE: I64 = 16 * 1024 * 1024
+
 fun OtlpParseChunkSize(line: String) -> I64 ! String {
 	var end = line.Len()
 	var i = 0
@@ -118,7 +121,10 @@ fun OtlpParseChunkSize(line: String) -> I64 ! String {
 	for k < raw.Len() {
 		let d = OtlpHexDigitAny(raw.ByteAt(k))
 		if d < 0 { return .Err("invalid hex chunk size: " + raw) }
-		acc = acc << 4 | d
+		if acc > (MAX_OTLP_CHUNK_SIZE - d) / 16 {
+			return .Err("chunk size overflow or exceeds maximum: " + raw)
+		}
+		acc = acc * 16 + d
 		k += 1
 	}
 	.Ok(acc)
@@ -161,6 +167,9 @@ fun OtlpDecodeChunkedStream(conn: net.TcpStream, leftover: String) -> String ! O
 				return .Err(OtlpError.Transport("truncated chunked response body"))
 			}
 			buf = buf + chunk
+		}
+		if buf.ByteAt(dataEnd) != b'\r' || buf.ByteAt(dataEnd + 1) != b'\n' {
+			return .Err(OtlpError.Parse("invalid chunk terminator: expected CRLF after chunk data"))
 		}
 		out.Append(buf.Slice(dataStart, dataEnd))
 		buf = buf.Slice(dataEnd + 2, buf.Len())

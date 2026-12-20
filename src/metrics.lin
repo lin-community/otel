@@ -566,7 +566,12 @@ struct MeterInner {
 	startTimeUnixNanos: I64
 	instruments: List[RegisteredInstrument]
 	indexByName: Map[String, I64]
+	typeByName: Map[String, String]
 	conflicts: List[String]
+}
+
+fun MetricInstrumentKey(name: String, kind: String) -> String {
+	kind + "\x1F" + name
 }
 
 struct CounterSlot {
@@ -598,6 +603,7 @@ def Meter {
 	fun New(scope: InstrumentationScope, startNs: I64) -> Meter {
 		let emptyInsts: List[RegisteredInstrument] = []
 		let emptyIdx: Map[String, I64] = [:]
+		let emptyTypes: Map[String, String] = [:]
 		let emptyConf: List[String] = []
 		Meter{
 			mu: Mutex[MeterInner].New(MeterInner{
@@ -605,6 +611,7 @@ def Meter {
 			startTimeUnixNanos: startNs
 			instruments: emptyInsts
 			indexByName: emptyIdx
+			typeByName: emptyTypes
 			conflicts: emptyConf
 		})
 		}
@@ -615,26 +622,31 @@ def Meter {
 	pub fun Counter(self, name: String, description: String, unit: String) -> Counter {
 		let out = box CounterSlot{ val: .None }
 		self.mu.With((st) => {
-			if let .Some(idx) = st.indexByName.Get(name) {
+			let key = MetricInstrumentKey(name, "counter")
+			if let .Some(idx) = st.indexByName.Get(key) {
 				match st.instruments[idx] {
 					.Counter(existing) => {
 						out.val = .Some(existing)
 						return
 					}
-					_ => {
-						var cur = *st
-						cur.conflicts.Push("otel: metric name '" + name + "' already registered with a different instrument type")
-						*st = cur
-						out.val = .Some(Counter.New(name, description, unit, cur.startTimeUnixNanos))
-						return
-					}
+					_ => {}
 				}
 			}
 			var cur = *st
+			match cur.typeByName.Get(name) {
+				.Some(existingType) => {
+					if existingType != "counter" {
+						cur.conflicts.Push("otel: metric name '" + name + "' already registered with a different instrument type")
+					}
+				}
+				.None => {
+					cur.typeByName.Set(name, "counter")
+				}
+			}
 			let c = Counter.New(name, description, unit, cur.startTimeUnixNanos)
 			let idx = cur.instruments.Len()
 			cur.instruments.Push(RegisteredInstrument.Counter(c))
-			cur.indexByName.Set(name, idx)
+			cur.indexByName.Set(key, idx)
 			*st = cur
 			out.val = .Some(c)
 		})
@@ -649,26 +661,31 @@ def Meter {
 	pub fun UpDownCounter(self, name: String, description: String, unit: String) -> UpDownCounter {
 		let out = box UpDownCounterSlot{ val: .None }
 		self.mu.With((st) => {
-			if let .Some(idx) = st.indexByName.Get(name) {
+			let key = MetricInstrumentKey(name, "updowncounter")
+			if let .Some(idx) = st.indexByName.Get(key) {
 				match st.instruments[idx] {
 					.UpDownCounter(existing) => {
 						out.val = .Some(existing)
 						return
 					}
-					_ => {
-						var cur = *st
-						cur.conflicts.Push("otel: metric name '" + name + "' already registered with a different instrument type")
-						*st = cur
-						out.val = .Some(UpDownCounter.New(name, description, unit, cur.startTimeUnixNanos))
-						return
-					}
+					_ => {}
 				}
 			}
 			var cur = *st
+			match cur.typeByName.Get(name) {
+				.Some(existingType) => {
+					if existingType != "updowncounter" {
+						cur.conflicts.Push("otel: metric name '" + name + "' already registered with a different instrument type")
+					}
+				}
+				.None => {
+					cur.typeByName.Set(name, "updowncounter")
+				}
+			}
 			let c = UpDownCounter.New(name, description, unit, cur.startTimeUnixNanos)
 			let idx = cur.instruments.Len()
 			cur.instruments.Push(RegisteredInstrument.UpDownCounter(c))
-			cur.indexByName.Set(name, idx)
+			cur.indexByName.Set(key, idx)
 			*st = cur
 			out.val = .Some(c)
 		})
@@ -683,26 +700,31 @@ def Meter {
 	pub fun Gauge(self, name: String, description: String, unit: String) -> Gauge {
 		let out = box GaugeSlot{ val: .None }
 		self.mu.With((st) => {
-			if let .Some(idx) = st.indexByName.Get(name) {
+			let key = MetricInstrumentKey(name, "gauge")
+			if let .Some(idx) = st.indexByName.Get(key) {
 				match st.instruments[idx] {
 					.Gauge(existing) => {
 						out.val = .Some(existing)
 						return
 					}
-					_ => {
-						var cur = *st
-						cur.conflicts.Push("otel: metric name '" + name + "' already registered with a different instrument type")
-						*st = cur
-						out.val = .Some(Gauge.New(name, description, unit, cur.startTimeUnixNanos))
-						return
-					}
+					_ => {}
 				}
 			}
 			var cur = *st
+			match cur.typeByName.Get(name) {
+				.Some(existingType) => {
+					if existingType != "gauge" {
+						cur.conflicts.Push("otel: metric name '" + name + "' already registered with a different instrument type")
+					}
+				}
+				.None => {
+					cur.typeByName.Set(name, "gauge")
+				}
+			}
 			let g = Gauge.New(name, description, unit, cur.startTimeUnixNanos)
 			let idx = cur.instruments.Len()
 			cur.instruments.Push(RegisteredInstrument.Gauge(g))
-			cur.indexByName.Set(name, idx)
+			cur.indexByName.Set(key, idx)
 			*st = cur
 			out.val = .Some(g)
 		})
@@ -723,26 +745,31 @@ def Meter {
 	pub fun HistogramWithBounds(self, name: String, description: String, unit: String, bounds: List[F64]) -> Histogram {
 		let out = box HistogramSlot{ val: .None }
 		self.mu.With((st) => {
-			if let .Some(idx) = st.indexByName.Get(name) {
+			let key = MetricInstrumentKey(name, "histogram")
+			if let .Some(idx) = st.indexByName.Get(key) {
 				match st.instruments[idx] {
 					.Histogram(existing) => {
 						out.val = .Some(existing)
 						return
 					}
-					_ => {
-						var cur = *st
-						cur.conflicts.Push("otel: metric name '" + name + "' already registered with a different instrument type")
-						*st = cur
-						out.val = .Some(Histogram.New(name, description, unit, bounds, cur.startTimeUnixNanos))
-						return
-					}
+					_ => {}
 				}
 			}
 			var cur = *st
+			match cur.typeByName.Get(name) {
+				.Some(existingType) => {
+					if existingType != "histogram" {
+						cur.conflicts.Push("otel: metric name '" + name + "' already registered with a different instrument type")
+					}
+				}
+				.None => {
+					cur.typeByName.Set(name, "histogram")
+				}
+			}
 			let h = Histogram.New(name, description, unit, bounds, cur.startTimeUnixNanos)
 			let idx = cur.instruments.Len()
 			cur.instruments.Push(RegisteredInstrument.Histogram(h))
-			cur.indexByName.Set(name, idx)
+			cur.indexByName.Set(key, idx)
 			*st = cur
 			out.val = .Some(h)
 		})

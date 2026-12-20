@@ -71,7 +71,6 @@ fun TestTraceIdAndSpanId(t: ^testing.Test) {
 	}
 
 	let sid = match SpanId.FromHex("00f067aa0ba902b7") {
-
 		.Ok(v) => v
 		.Err(e) => {
 			t.Fail("SpanId.FromHex failed: " + e)
@@ -687,14 +686,53 @@ fun TestP0MetricConflictsAndSeriesLimit(t: ^testing.Test) {
 	t.Equal(rm.scopeMetrics.Len(), 1)
 	let metrics = rm.scopeMetrics[0].metrics
 	var sharedCount: I64 = 0
+	var sawCounterSeries = false
+	var sawGaugeSeries = false
 	var mi: I64 = 0
 	for mi < metrics.Len() {
 		if metrics[mi].name == "shared.name" {
 			sharedCount += 1
+			match metrics[mi].data {
+				.Sum(sd) => {
+					if sd.isMonotonic && sd.dataPoints.Len() == 1 && ApproxEq(sd.dataPoints[0].value, 1.0, 1e-9) {
+						sawCounterSeries = true
+					}
+				}
+				.Gauge(pts) => {
+					if pts.Len() == 1 && ApproxEq(pts[0].value, 5.0, 1e-9) {
+						sawGaugeSeries = true
+					}
+				}
+				_ => {}
+			}
 		}
 		mi += 1
 	}
-	t.Equal(sharedCount, 1)
+	// OT-8: conflicting registration registers each instrument type and both series collect (no data loss).
+	t.Equal(sharedCount, 2)
+	t.Assert(sawCounterSeries, "counter series under shared.name must be collected")
+	t.Assert(sawGaugeSeries, "gauge series under shared.name must be collected")
+	// Re-requesting the same type returns the existing instrument without logging another conflict.
+	let gaugeAgain = meter.Gauge("shared.name", "Gauge", "1")
+	gaugeAgain.Set(7.0, [])
+	t.Equal(meter.ConflictCount(), 1)
+	let rmAgain = mp.CollectMetricsAt(1710000001500000000)
+	var gaugeVal = -1.0
+	var ai = 0
+	for ai < rmAgain.scopeMetrics[0].metrics.Len() {
+		if rmAgain.scopeMetrics[0].metrics[ai].name == "shared.name" {
+			match rmAgain.scopeMetrics[0].metrics[ai].data {
+				.Gauge(pts) => {
+					if pts.Len() == 1 {
+						gaugeVal = pts[0].value
+					}
+				}
+				_ => {}
+			}
+		}
+		ai += 1
+	}
+	t.Assert(ApproxEq(gaugeVal, 7.0, 1e-9), "re-requested gauge shares the registered series")
 
 	// OT-8: series cardinality limit drops new series and reports dropped count.
 	let capped = meter.Counter("cardinality.test", "Cardinality", "1")

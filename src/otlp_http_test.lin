@@ -1,8 +1,10 @@
 @file:When(BuildTarget.IS_TEST && BuildTarget.HAS_NET)
 
+import std.fs
 import std.http
 import std.net
 import std.os
+import std.process
 import std.testing
 
 // ============================================================================
@@ -24,7 +26,6 @@ fun TestLoopbackOtlpHttpExport(t: ^testing.Test) {
 	let port = listener.Port()
 
 	let srv = spawn {
-
 		// 1. POST /v1/traces -> 200 OK {}
 		_ = http.ServeOne(listener, (req: http.Request) => {
 			let ct = req.headers.GetOr("Content-Type", "")
@@ -189,7 +190,7 @@ fun RawReadRequest(stream: net.TcpStream) -> String {
 
 @Test
 fun TestP0HttpTruncatedInvalidContentLengthChunkedAndInvalidJson(t: ^testing.Test) {
-	let cases: List[String] = ["truncated_cl", "bad_cl", "truncated_chunked", "invalid_json"]
+	let cases: List[String] = ["truncated_cl", "bad_cl", "truncated_chunked", "invalid_json", "bad_chunk_crlf", "huge_chunk"]
 	var ci: I64 = 0
 	for ci < cases.Len() {
 		let mode = cases[ci]
@@ -217,6 +218,10 @@ fun TestP0HttpTruncatedInvalidContentLengthChunkedAndInvalidJson(t: ^testing.Tes
 				"HTTP/1.1 200 OK\r\nContent-Length: abc\r\nConnection: close\r\n\r\n"
 			} else if mode == "truncated_chunked" {
 				"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nab"
+			} else if mode == "bad_chunk_crlf" {
+				"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n2\r\n{}XX"
+			} else if mode == "huge_chunk" {
+				"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\nffffffffffffffff\r\n"
 			} else {
 				"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nnot-json"
 			}
@@ -401,4 +406,65 @@ fun TestOpt7ChunkedAndNoContentLengthAndStatusClassification(t: ^testing.Test) {
 	t.Assert(OtlpError.HttpStatus(500, "internal").IsRetryable() == false, "500 not retryable")
 	t.Assert(OtlpError.HttpStatus(429, "rate limited").IsRetryable(), "429 retryable")
 	t.Assert(OtlpError.Parse("bad").IsRetryable() == false, "Parse not retryable")
+}
+
+@Test
+fun TestP0ChunkSizeValidationAndCurlConfigPermissions(t: ^testing.Test) {
+	// OT-2/OT-7: chunk-size parser rejects invalid hex, overflow, and oversized chunks.
+	match OtlpParseChunkSize("1f") {
+		.Ok(n) => t.Equal(n, 31)
+		.Err(e) => t.Fail("valid chunk size failed: " + e)
+	}
+	match OtlpParseChunkSize("1f;ext=1") {
+		.Ok(n) => t.Equal(n, 31)
+		.Err(e) => t.Fail("chunk extension failed: " + e)
+	}
+	match OtlpParseChunkSize("1000000") {
+		.Ok(n) => t.Equal(n, 16 * 1024 * 1024)
+		.Err(e) => t.Fail("max chunk size should be accepted: " + e)
+	}
+	if let .Ok(_) = OtlpParseChunkSize("ffffffffffffffff") {
+		t.Fail("overflow chunk size must be rejected")
+	}
+	if let .Ok(_) = OtlpParseChunkSize("1000001") {
+		t.Fail("oversized chunk must be rejected")
+	}
+	if let .Ok(_) = OtlpParseChunkSize("zz") {
+		t.Fail("invalid hex chunk size must be rejected")
+	}
+	if let .Ok(_) = OtlpParseChunkSize("") {
+		t.Fail("empty chunk size must be rejected")
+	}
+
+	// OT-4: curl -K config is created with owner-only 0600 permissions before credentials are written.
+	if os.HostOS() == "windows" { return }
+	let dir = t.TempDir()
+	let cfgPath = dir + "/lin-otel-secret.cfg"
+	let cfg = "header = \"Authorization: Bearer secret-token\"\n"
+	match WriteCurlConfigFile(cfgPath, cfg) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("WriteCurlConfigFile failed: " + e)
+			return
+		}
+	}
+	match fs.ReadText(cfgPath) {
+		.Ok(txt) => t.Equal(txt, cfg)
+		.Err(e) => t.Fail("failed to read curl config: " + e.ToString())
+	}
+	var statCmd = process.Command.New("stat")
+	if os.HostOS() == "macos" {
+		statCmd.Arg("-f")
+		statCmd.Arg("%Lp")
+	} else {
+		statCmd.Arg("-c")
+		statCmd.Arg("%a")
+	}
+	statCmd.Arg(cfgPath)
+	match statCmd.Output() {
+		.Ok(o) => t.Equal(o.stdout.Trim(), "600")
+		.Err(e) => t.Fail("stat failed: " + e.ToString())
+	}
+	WipeAndRemoveCurlConfig(cfgPath)
+	t.Assert(!fs.Exists(cfgPath), "temp curl config must be removed")
 }

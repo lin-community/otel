@@ -90,9 +90,12 @@ fun AppendU64BEBytes(out: List[U8], v: U64) {
 	}
 }
 
-/// Draws `count` bytes from `provider`, falling back to a non-cryptographic RNG if it fails.
-/// Fallback usage is observable via `RandomFallbackCount()`.
-fun SecureRandomBytesWith(count: I64, provider: () -> List[U8] ! String) -> List[U8] {
+/// Draws `count` bytes from `provider`, falling back to a non-cryptographic RNG if it fails
+/// or returns the wrong length. Fallback usage is observable via `RandomFallbackCount()`.
+///
+/// Public provider hook: callers may inject a custom entropy source while preserving the
+/// observable fallback accounting used by `TraceId.Random` / `SpanId.Random`.
+pub fun SecureRandomBytesWith(count: I64, provider: () -> List[U8] ! String) -> List[U8] {
 	match provider() {
 		.Ok(bs) => {
 			if bs.Len() == count { return bs }

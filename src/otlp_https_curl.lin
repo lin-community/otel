@@ -118,6 +118,58 @@ fun TempCurlConfigPath() -> String ! String {
 	.Ok(cleanDir + "/lin-otel-curl-" + HexTagBytes(bs) + ".cfg")
 }
 
+@When(BuildTarget.IS_UNIX)
+fun RestrictCurlConfigPermissions(path: String) -> Unit ! String {
+	var cmd = process.Command.New("chmod")
+	cmd.Arg("600")
+	cmd.Arg(path)
+	match cmd.Status() {
+		.Ok(code) => {
+			if code != 0 {
+				return .Err("https: chmod 600 failed with status " + I64ToString(code))
+			}
+			.Ok(.())
+		}
+		.Err(e) => .Err("https: chmod 600 failed: " + e.ToString())
+	}
+}
+
+@When(!BuildTarget.IS_UNIX)
+fun RestrictCurlConfigPermissions(path: String) -> Unit ! String {
+	_ = path
+	.Ok(.())
+}
+
+/// Creates `path` empty, restricts it to owner-only permissions on Unix, then writes `config`.
+/// Failing to restrict permissions aborts before any credentials are written.
+fun WriteCurlConfigFile(path: String, config: String) -> Unit ! String {
+	match fs.WriteText(path, "") {
+		.Ok(_) => {}
+		.Err(e) => return .Err("https: failed to create curl config: " + e.ToString())
+	}
+	match RestrictCurlConfigPermissions(path) {
+		.Ok(_) => {}
+		.Err(e) => {
+			_ = fs.Remove(path)
+			return .Err(e)
+		}
+	}
+	match fs.WriteText(path, config) {
+		.Ok(_) => {}
+		.Err(e) => {
+			_ = fs.Remove(path)
+			return .Err("https: failed to write curl config: " + e.ToString())
+		}
+	}
+	.Ok(.())
+}
+
+/// Best-effort wipe (truncate to empty) then delete a temporary curl config file.
+fun WipeAndRemoveCurlConfig(path: String) {
+	_ = fs.WriteText(path, "")
+	_ = fs.Remove(path)
+}
+
 fun ExecuteOtlpHttpsCurl(req: OtlpHttpRequest) -> http.Response ! OtlpError {
 	if let .Err(e) = OtlpValidateHeaders(req.headers) {
 		return .Err(OtlpError.InvalidConfig(e))
@@ -126,12 +178,12 @@ fun ExecuteOtlpHttpsCurl(req: OtlpHttpRequest) -> http.Response ! OtlpError {
 		.Ok(p) => p
 		.Err(e) => return .Err(OtlpError.Transport(e))
 	}
-	match fs.WriteText(cfgPath, BuildCurlConfig(req)) {
+	match WriteCurlConfigFile(cfgPath, BuildCurlConfig(req)) {
 		.Ok(_) => {}
-		.Err(e) => return .Err(OtlpError.Transport("https: failed to write curl config: " + e.ToString()))
+		.Err(e) => return .Err(OtlpError.Transport(e))
 	}
 	defer {
-		_ = fs.Remove(cfgPath)
+		WipeAndRemoveCurlConfig(cfgPath)
 	}
 
 	var cmd = process.Command.New("curl")
@@ -148,7 +200,6 @@ fun ExecuteOtlpHttpsCurl(req: OtlpHttpRequest) -> http.Response ! OtlpError {
 	cmd.Arg(req.url)
 
 	let out = match cmd.Output() {
-
 		.Ok(o) => o
 		.Err(e) => return .Err(OtlpError.Transport("https: failed to execute curl: " + e.ToString()))
 	}
