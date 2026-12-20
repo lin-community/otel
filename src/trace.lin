@@ -401,15 +401,15 @@ def TracerProvider {
 		let empty: List[SpanData] = []
 		TracerProvider{
 			mu: Mutex[TracerProviderInner].New(TracerProviderInner{
-			resource: resource
-			sampler: Sampler.AlwaysOn
-			pending: empty
-			maxBatchSize: DEFAULT_MAX_BATCH_SIZE
-			maxQueueSize: DEFAULT_MAX_QUEUE_SIZE
-			droppedCount: 0
-			memoryExporter: .None
-			shutdown: false
-		})
+				resource: resource
+				sampler: Sampler.AlwaysOn
+				pending: empty
+				maxBatchSize: DEFAULT_MAX_BATCH_SIZE
+				maxQueueSize: DEFAULT_MAX_QUEUE_SIZE
+				droppedCount: 0
+				memoryExporter: .None
+				shutdown: false
+			})
 		}
 	}
 

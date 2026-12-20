@@ -245,11 +245,11 @@ fun CollectNumberMetric(mu: Mutex[NumberInstrumentInner], timeUnixNanos: I64) ->
 	let emptyPts: List[NumberDataPoint] = []
 	let out = box MetricSlot{
 		val: Metric{
-		name: ""
-		description: ""
-		unit: ""
-		data: MetricData.Sum(SumData{ isMonotonic: true; dataPoints: emptyPts })
-	}
+			name: ""
+			description: ""
+			unit: ""
+			data: MetricData.Sum(SumData{ isMonotonic: true; dataPoints: emptyPts })
+		}
 	}
 	mu.With((st) => {
 		let pts = CollectNumberPointsLocked(*st, timeUnixNanos)
@@ -435,15 +435,15 @@ def Histogram {
 		let ser: List[HistogramSeries] = []
 		Histogram{
 			mu: Mutex[HistogramInner].New(HistogramInner{
-			name: name
-			description: description
-			unit: unit
-			startTimeUnixNanos: startNs
-			bounds: cleanBounds
-			indexByKey: idx
-			series: ser
-			droppedSeries: 0
-		})
+				name: name
+				description: description
+				unit: unit
+				startTimeUnixNanos: startNs
+				bounds: cleanBounds
+				indexByKey: idx
+				series: ser
+				droppedSeries: 0
+			})
 		}
 	}
 
@@ -514,11 +514,11 @@ def Histogram {
 		let emptyPts: List[HistogramDataPoint] = []
 		let out = box MetricSlot{
 			val: Metric{
-			name: ""
-			description: ""
-			unit: ""
-			data: MetricData.Histogram(emptyPts)
-		}
+				name: ""
+				description: ""
+				unit: ""
+				data: MetricData.Histogram(emptyPts)
+			}
 		}
 		self.mu.With((st) => {
 			let pts: List[HistogramDataPoint] = []
@@ -612,13 +612,13 @@ def Meter {
 		let emptyConf: List[String] = []
 		Meter{
 			mu: Mutex[MeterInner].New(MeterInner{
-			scope: scope
-			startTimeUnixNanos: startNs
-			instruments: emptyInsts
-			indexByName: emptyIdx
-			typeByName: emptyTypes
-			conflicts: emptyConf
-		})
+				scope: scope
+				startTimeUnixNanos: startNs
+				instruments: emptyInsts
+				indexByName: emptyIdx
+				typeByName: emptyTypes
+				conflicts: emptyConf
+			})
 		}
 	}
 
@@ -875,11 +875,11 @@ def MeterProvider {
 		let emptyIdx: Map[String, I64] = [:]
 		MeterProvider{
 			mu: Mutex[MeterProviderInner].New(MeterProviderInner{
-			resource: resource
-			startTimeUnixNanos: startTimeUnixNanos
-			meters: emptyMeters
-			indexByKey: emptyIdx
-		})
+				resource: resource
+				startTimeUnixNanos: startTimeUnixNanos
+				meters: emptyMeters
+				indexByKey: emptyIdx
+			})
 		}
 	}
 
