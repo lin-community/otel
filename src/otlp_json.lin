@@ -1,0 +1,777 @@
+//! OTLP/HTTP JSON v1.3 Protobuf-JSON encoder for traces (`/v1/traces`) and metrics (`/v1/metrics`),
+//! plus response `partialSuccess` decoding.
+
+const OTLP_AGGREGATION_TEMPORALITY_CUMULATIVE: I64 = 2
+
+fun JsonHexLower(n: I64) -> U8 {
+	if n < 10 {
+		(b'0' as I64 + n) as U8
+	} else {
+		(b'a' as I64 + (n - 10)) as U8
+	}
+}
+
+fun AppendJsonStr(sb: StringBuilder, s: String) {
+	sb.AppendByte(b'"')
+	var i = 0
+	for i < s.Len() {
+		let b = s.ByteAt(i)
+		if b == b'"' {
+			sb.Append("\\\"")
+		} else if b == b'\\' {
+			sb.Append("\\\\")
+		} else if b == 0x08 {
+			sb.Append("\\b")
+		} else if b == 0x0C {
+			sb.Append("\\f")
+		} else if b == b'\n' {
+			sb.Append("\\n")
+		} else if b == b'\r' {
+			sb.Append("\\r")
+		} else if b == b'\t' {
+			sb.Append("\\t")
+		} else if b < 0x20 {
+			let n = b as I64
+			sb.Append("\\u00")
+			sb.AppendByte(JsonHexLower(n >> 4 & 0xF))
+			sb.AppendByte(JsonHexLower(n & 0xF))
+		} else {
+			sb.AppendByte(b)
+		}
+		i += 1
+	}
+	sb.AppendByte(b'"')
+}
+
+fun AppendJsonF64(sb: StringBuilder, v: F64) {
+	if v != v {
+		sb.Append("\"NaN\"")
+		return
+	}
+	if v - v != 0.0 {
+		if v > 0.0 {
+			sb.Append("\"Infinity\"")
+		} else {
+			sb.Append("\"-Infinity\"")
+		}
+		return
+	}
+	if v == 0.0 {
+		sb.Append("0")
+		return
+	}
+	sb.AppendF64(v)
+}
+
+fun AppendJsonInt64String(sb: StringBuilder, v: I64) {
+	sb.AppendByte(b'"')
+	sb.AppendI64(v)
+	sb.AppendByte(b'"')
+}
+
+fun AppendOtlpAnyValue(sb: StringBuilder, v: AttrValue) {
+	sb.AppendByte(b'{')
+	match v {
+		.Str(s) => {
+			sb.Append("\"stringValue\":")
+			AppendJsonStr(sb, s)
+		}
+		.Bool(b) => {
+			sb.Append("\"boolValue\":")
+			sb.Append(if b { "true" } else { "false" })
+		}
+		.Int(n) => {
+			sb.Append("\"intValue\":")
+			AppendJsonInt64String(sb, n)
+		}
+		.Float(f) => {
+			sb.Append("\"doubleValue\":")
+			AppendJsonF64(sb, f)
+		}
+		.StrArray(xs) => {
+			sb.Append("\"arrayValue\":{\"values\":[")
+			var i = 0
+			for i < xs.Len() {
+				if i > 0 {
+					sb.AppendByte(b',')
+				}
+				sb.Append("{\"stringValue\":")
+				AppendJsonStr(sb, xs[i])
+				sb.AppendByte(b'}')
+				i += 1
+			}
+			sb.Append("]}")
+		}
+		.IntArray(xs) => {
+			sb.Append("\"arrayValue\":{\"values\":[")
+			var i = 0
+			for i < xs.Len() {
+				if i > 0 {
+					sb.AppendByte(b',')
+				}
+				sb.Append("{\"intValue\":")
+				AppendJsonInt64String(sb, xs[i])
+				sb.AppendByte(b'}')
+				i += 1
+			}
+			sb.Append("]}")
+		}
+	}
+	sb.AppendByte(b'}')
+}
+
+fun AppendOtlpAttributes(sb: StringBuilder, attrs: List[Attribute]) {
+	sb.AppendByte(b'[')
+	var i = 0
+	for i < attrs.Len() {
+		if i > 0 {
+			sb.AppendByte(b',')
+		}
+		sb.Append("{\"key\":")
+		AppendJsonStr(sb, attrs[i].key)
+		sb.Append(",\"value\":")
+		AppendOtlpAnyValue(sb, attrs[i].value)
+		sb.AppendByte(b'}')
+		i += 1
+	}
+	sb.AppendByte(b']')
+}
+
+fun AppendOtlpResource(sb: StringBuilder, res: Resource) {
+	sb.Append("{\"attributes\":")
+	AppendOtlpAttributes(sb, res.attributes)
+	sb.AppendByte(b'}')
+}
+
+fun AppendOtlpScope(sb: StringBuilder, scope: InstrumentationScope) {
+	sb.Append("{\"name\":")
+	AppendJsonStr(sb, scope.name)
+	if scope.version.Len() > 0 {
+		sb.Append(",\"version\":")
+		AppendJsonStr(sb, scope.version)
+	}
+	if scope.attributes.Len() > 0 {
+		sb.Append(",\"attributes\":")
+		AppendOtlpAttributes(sb, scope.attributes)
+	}
+	sb.AppendByte(b'}')
+}
+
+fun AppendOtlpSpan(sb: StringBuilder, sp: SpanData) {
+	sb.Append("{\"traceId\":")
+	AppendJsonStr(sb, sp.context.traceId.ToHex())
+	sb.Append(",\"spanId\":")
+	AppendJsonStr(sb, sp.context.spanId.ToHex())
+	if !sp.context.traceState.IsEmpty() {
+		sb.Append(",\"traceState\":")
+		AppendJsonStr(sb, sp.context.traceState.Format())
+	}
+	if sp.parentSpanId.IsValid() {
+		sb.Append(",\"parentSpanId\":")
+		AppendJsonStr(sb, sp.parentSpanId.ToHex())
+	}
+	if sp.context.traceFlags.bits != 0 as U8 {
+		sb.Append(",\"flags\":")
+		sb.AppendI64(sp.context.traceFlags.bits as I64)
+	}
+	sb.Append(",\"name\":")
+	AppendJsonStr(sb, sp.name)
+	sb.Append(",\"kind\":")
+	sb.AppendI64(sp.kind.ToOtlpInt())
+	sb.Append(",\"startTimeUnixNano\":")
+	AppendJsonInt64String(sb, sp.startTimeUnixNanos)
+	sb.Append(",\"endTimeUnixNano\":")
+	AppendJsonInt64String(sb, sp.endTimeUnixNanos)
+	if sp.attributes.Len() > 0 {
+		sb.Append(",\"attributes\":")
+		AppendOtlpAttributes(sb, sp.attributes)
+	}
+	if sp.events.Len() > 0 {
+		sb.Append(",\"events\":[")
+		var ei = 0
+		for ei < sp.events.Len() {
+			if ei > 0 {
+				sb.AppendByte(b',')
+			}
+			let ev = sp.events[ei]
+			sb.Append("{\"timeUnixNano\":")
+			AppendJsonInt64String(sb, ev.timeUnixNanos)
+			sb.Append(",\"name\":")
+			AppendJsonStr(sb, ev.name)
+			if ev.attributes.Len() > 0 {
+				sb.Append(",\"attributes\":")
+				AppendOtlpAttributes(sb, ev.attributes)
+			}
+			sb.AppendByte(b'}')
+			ei += 1
+		}
+		sb.AppendByte(b']')
+	}
+	if sp.links.Len() > 0 {
+		sb.Append(",\"links\":[")
+		var li = 0
+		for li < sp.links.Len() {
+			if li > 0 {
+				sb.AppendByte(b',')
+			}
+			let ln = sp.links[li]
+			sb.Append("{\"traceId\":")
+			AppendJsonStr(sb, ln.context.traceId.ToHex())
+			sb.Append(",\"spanId\":")
+			AppendJsonStr(sb, ln.context.spanId.ToHex())
+			if !ln.context.traceState.IsEmpty() {
+				sb.Append(",\"traceState\":")
+				AppendJsonStr(sb, ln.context.traceState.Format())
+			}
+			if ln.attributes.Len() > 0 {
+				sb.Append(",\"attributes\":")
+				AppendOtlpAttributes(sb, ln.attributes)
+			}
+			if ln.context.traceFlags.bits != 0 as U8 {
+				sb.Append(",\"flags\":")
+				sb.AppendI64(ln.context.traceFlags.bits as I64)
+			}
+			sb.AppendByte(b'}')
+			li += 1
+		}
+		sb.AppendByte(b']')
+	}
+	match sp.status {
+		.Unset => {}
+		.Ok => {
+			sb.Append(",\"status\":{\"code\":1}")
+		}
+		.Error(msg) => {
+			sb.Append(",\"status\":{\"code\":2")
+			if msg.Len() > 0 {
+				sb.Append(",\"message\":")
+				AppendJsonStr(sb, msg)
+			}
+			sb.AppendByte(b'}')
+		}
+	}
+	sb.AppendByte(b'}')
+}
+
+struct ScopeSpanGroup {
+	key: String
+	scope: InstrumentationScope
+	spans: List[SpanData]
+}
+
+struct ResourceSpanGroup {
+	key: String
+	resource: Resource
+	scopes: List[ScopeSpanGroup]
+}
+
+/// Encodes a batch of `SpanData` into an OTLP/HTTP JSON v1.3 `ExportTraceServiceRequest` payload
+/// (`{"resourceSpans":[{"resource":...,"scopeSpans":[{"scope":...,"spans":[...]}]}]}`).
+pub fun EncodeTracesJson(spans: List[SpanData]) -> String {
+	let groups: List[ResourceSpanGroup] = []
+	let resIdx: Map[String, I64] = [:]
+
+	var i = 0
+	for i < spans.Len() {
+		let sp = spans[i]
+		let rKey = sp.resource.CanonicalKey()
+		let sKey = sp.scope.CanonicalKey()
+		if let .Some(ri) = resIdx.Get(rKey) {
+			var rg = groups[ri]
+			var foundScope = false
+			var si = 0
+			for si < rg.scopes.Len() {
+				if rg.scopes[si].key == sKey {
+					rg.scopes[si].spans.Push(sp)
+					foundScope = true
+					break
+				}
+				si += 1
+			}
+			if !foundScope {
+				rg.scopes.Push(ScopeSpanGroup{ key: sKey; scope: sp.scope; spans: [sp] })
+			}
+			groups.Set(ri, rg)
+		} else {
+			let ri = groups.Len()
+			resIdx.Set(rKey, ri)
+			let sg = ScopeSpanGroup{ key: sKey; scope: sp.scope; spans: [sp] }
+			groups.Push(ResourceSpanGroup{ key: rKey; resource: sp.resource; scopes: [sg] })
+		}
+		i += 1
+	}
+
+	let sb = StringBuilder.New()
+	sb.Append("{\"resourceSpans\":[")
+	var ri = 0
+	for ri < groups.Len() {
+		if ri > 0 {
+			sb.AppendByte(b',')
+		}
+		let rg = groups[ri]
+		sb.Append("{\"resource\":")
+		AppendOtlpResource(sb, rg.resource)
+		sb.Append(",\"scopeSpans\":[")
+		var si = 0
+		for si < rg.scopes.Len() {
+			if si > 0 {
+				sb.AppendByte(b',')
+			}
+			let sg = rg.scopes[si]
+			sb.Append("{\"scope\":")
+			AppendOtlpScope(sb, sg.scope)
+			sb.Append(",\"spans\":[")
+			var pi = 0
+			for pi < sg.spans.Len() {
+				if pi > 0 {
+					sb.AppendByte(b',')
+				}
+				AppendOtlpSpan(sb, sg.spans[pi])
+				pi += 1
+			}
+			sb.Append("]}")
+			si += 1
+		}
+		sb.Append("]}")
+		ri += 1
+	}
+	sb.Append("]}")
+	sb.Build()
+}
+
+// ============================================================================
+// Metrics OTLP/HTTP JSON v1.3 Encoding
+// ============================================================================
+
+fun AppendOtlpNumberDataPoint(sb: StringBuilder, pt: NumberDataPoint) {
+	sb.AppendByte(b'{')
+	var needComma = false
+	if pt.attributes.Len() > 0 {
+		sb.Append("\"attributes\":")
+		AppendOtlpAttributes(sb, pt.attributes)
+		needComma = true
+	}
+	if needComma {
+		sb.AppendByte(b',')
+	}
+	sb.Append("\"startTimeUnixNano\":")
+	AppendJsonInt64String(sb, pt.startTimeUnixNanos)
+	sb.Append(",\"timeUnixNano\":")
+	AppendJsonInt64String(sb, pt.timeUnixNanos)
+	sb.Append(",\"asDouble\":")
+	AppendJsonF64(sb, pt.value)
+	sb.AppendByte(b'}')
+}
+
+fun AppendOtlpHistogramDataPoint(sb: StringBuilder, pt: HistogramDataPoint) {
+	sb.AppendByte(b'{')
+	var needComma = false
+	if pt.attributes.Len() > 0 {
+		sb.Append("\"attributes\":")
+		AppendOtlpAttributes(sb, pt.attributes)
+		needComma = true
+	}
+	if needComma {
+		sb.AppendByte(b',')
+	}
+	sb.Append("\"startTimeUnixNano\":")
+	AppendJsonInt64String(sb, pt.startTimeUnixNanos)
+	sb.Append(",\"timeUnixNano\":")
+	AppendJsonInt64String(sb, pt.timeUnixNanos)
+	sb.Append(",\"count\":")
+	AppendJsonInt64String(sb, pt.count)
+	sb.Append(",\"sum\":")
+	AppendJsonF64(sb, pt.sum)
+	sb.Append(",\"bucketCounts\":[")
+	var bi = 0
+	for bi < pt.bucketCounts.Len() {
+		if bi > 0 {
+			sb.AppendByte(b',')
+		}
+		AppendJsonInt64String(sb, pt.bucketCounts[bi])
+		bi += 1
+	}
+	sb.Append("],\"explicitBounds\":[")
+	var ei = 0
+	for ei < pt.explicitBounds.Len() {
+		if ei > 0 {
+			sb.AppendByte(b',')
+		}
+		AppendJsonF64(sb, pt.explicitBounds[ei])
+		ei += 1
+	}
+	sb.AppendByte(b']')
+	if pt.hasMinMax {
+		sb.Append(",\"min\":")
+		AppendJsonF64(sb, pt.min)
+		sb.Append(",\"max\":")
+		AppendJsonF64(sb, pt.max)
+	}
+	sb.AppendByte(b'}')
+}
+
+fun AppendOtlpMetric(sb: StringBuilder, m: Metric) {
+	sb.Append("{\"name\":")
+	AppendJsonStr(sb, m.name)
+	if m.description.Len() > 0 {
+		sb.Append(",\"description\":")
+		AppendJsonStr(sb, m.description)
+	}
+	if m.unit.Len() > 0 {
+		sb.Append(",\"unit\":")
+		AppendJsonStr(sb, m.unit)
+	}
+	match m.data {
+		.Sum(sd) => {
+			sb.Append(",\"sum\":{\"dataPoints\":[")
+			var i = 0
+			for i < sd.dataPoints.Len() {
+				if i > 0 {
+					sb.AppendByte(b',')
+				}
+				AppendOtlpNumberDataPoint(sb, sd.dataPoints[i])
+				i += 1
+			}
+			sb.Append("],\"aggregationTemporality\":")
+			sb.AppendI64(OTLP_AGGREGATION_TEMPORALITY_CUMULATIVE)
+			sb.Append(",\"isMonotonic\":")
+			sb.Append(if sd.isMonotonic { "true" } else { "false" })
+			sb.AppendByte(b'}')
+		}
+		.Gauge(pts) => {
+			sb.Append(",\"gauge\":{\"dataPoints\":[")
+			var i = 0
+			for i < pts.Len() {
+				if i > 0 {
+					sb.AppendByte(b',')
+				}
+				AppendOtlpNumberDataPoint(sb, pts[i])
+				i += 1
+			}
+			sb.Append("]}")
+		}
+		.Histogram(pts) => {
+			sb.Append(",\"histogram\":{\"dataPoints\":[")
+			var i = 0
+			for i < pts.Len() {
+				if i > 0 {
+					sb.AppendByte(b',')
+				}
+				AppendOtlpHistogramDataPoint(sb, pts[i])
+				i += 1
+			}
+			sb.Append("],\"aggregationTemporality\":")
+			sb.AppendI64(OTLP_AGGREGATION_TEMPORALITY_CUMULATIVE)
+			sb.AppendByte(b'}')
+		}
+	}
+	sb.AppendByte(b'}')
+}
+
+fun AppendOtlpResourceMetrics(sb: StringBuilder, rm: ResourceMetrics) {
+	sb.Append("{\"resource\":")
+	AppendOtlpResource(sb, rm.resource)
+	sb.Append(",\"scopeMetrics\":[")
+	var si = 0
+	for si < rm.scopeMetrics.Len() {
+		if si > 0 {
+			sb.AppendByte(b',')
+		}
+		let sm = rm.scopeMetrics[si]
+		sb.Append("{\"scope\":")
+		AppendOtlpScope(sb, sm.scope)
+		sb.Append(",\"metrics\":[")
+		var mi = 0
+		for mi < sm.metrics.Len() {
+			if mi > 0 {
+				sb.AppendByte(b',')
+			}
+			AppendOtlpMetric(sb, sm.metrics[mi])
+			mi += 1
+		}
+		sb.Append("]}")
+		si += 1
+	}
+	sb.Append("]}")
+}
+
+/// Encodes a single `ResourceMetrics` snapshot into an OTLP/HTTP JSON v1.3
+/// `ExportMetricsServiceRequest` payload (`{"resourceMetrics":[...]}`).
+pub fun EncodeMetricsJson(rm: ResourceMetrics) -> String {
+	EncodeResourceMetricsListJson([rm])
+}
+
+/// Encodes multiple `ResourceMetrics` batches into an OTLP/HTTP JSON v1.3
+/// `ExportMetricsServiceRequest` payload.
+pub fun EncodeResourceMetricsListJson(rms: List[ResourceMetrics]) -> String {
+	let sb = StringBuilder.New()
+	sb.Append("{\"resourceMetrics\":[")
+	var i = 0
+	for i < rms.Len() {
+		if i > 0 {
+			sb.AppendByte(b',')
+		}
+		AppendOtlpResourceMetrics(sb, rms[i])
+		i += 1
+	}
+	sb.Append("]}")
+	sb.Build()
+}
+
+// ============================================================================
+// Lightweight JSON Parser for OTLP Response (`partialSuccess` / errors)
+// ============================================================================
+
+struct OtlpPartialInfo {
+	hasPartial: Bool
+	rejectedCount: I64
+	errorMessage: String
+}
+
+struct MiniJsonEntry {
+	key: String
+	val: ^MiniJsonVal
+}
+
+enum MiniJsonVal {
+	Null
+	Bool(Bool)
+	Int(I64)
+	Str(String)
+	Arr(List[^MiniJsonVal])
+	Obj(List[MiniJsonEntry])
+}
+
+def MiniJsonVal {
+	fun Get(self, key: String) -> ?^MiniJsonVal {
+		match self {
+			.Obj(entries) => {
+				var i = 0
+				for i < entries.Len() {
+					if entries[i].key == key { return .Some(entries[i].val) }
+					i += 1
+				}
+				.None
+			}
+			_ => .None
+		}
+	}
+
+	fun AsStr(self) -> ?String {
+		match self {
+			.Str(s) => .Some(s)
+			_ => .None
+		}
+	}
+
+	fun AsI64Flexible(self) -> ?I64 {
+		match self {
+			.Int(n) => .Some(n)
+			.Str(s) => I64.Parse(s)
+			_ => .None
+		}
+	}
+}
+
+struct MiniJsonParser {
+	src: String
+	pos: I64
+	depth: I64
+}
+
+def MiniJsonParser {
+	fun SkipWs(var self) {
+		for self.pos < self.src.Len() {
+			let b = self.src.ByteAt(self.pos)
+			if b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' {
+				self.pos += 1
+			} else {
+				break
+			}
+		}
+	}
+
+	fun Peek(self) -> ?U8 {
+		self.src.GetByte(self.pos)
+	}
+
+	fun ParseVal(var self) -> ^MiniJsonVal ! String {
+		self.SkipWs()
+		if self.depth > 64 { return .Err("json depth exceeded") }
+		let b = match self.Peek() {
+			.Some(c) => c
+			.None => return .Err("unexpected EOF")
+		}
+		if b == b'"' {
+			let s = try self.ParseStr()
+			return .Ok(box MiniJsonVal.Str(s))
+		}
+		if b == b'{' { return self.ParseObj() }
+		if b == b'[' { return self.ParseArr() }
+		if b == b't' && self.pos + 4 <= self.src.Len() && self.src.Slice(self.pos, self.pos + 4) == "true" {
+			self.pos += 4
+			return .Ok(box MiniJsonVal.Bool(true))
+		}
+		if b == b'f' && self.pos + 5 <= self.src.Len() && self.src.Slice(self.pos, self.pos + 5) == "false" {
+			self.pos += 5
+			return .Ok(box MiniJsonVal.Bool(false))
+		}
+		if b == b'n' && self.pos + 4 <= self.src.Len() && self.src.Slice(self.pos, self.pos + 4) == "null" {
+			self.pos += 4
+			return .Ok(box MiniJsonVal.Null)
+		}
+		if b == b'-' || b >= b'0' && b <= b'9' { return self.ParseNum() }
+		.Err("unexpected json token")
+	}
+
+	fun ParseNum(var self) -> ^MiniJsonVal ! String {
+		let start = self.pos
+		if self.pos < self.src.Len() && self.src.ByteAt(self.pos) == b'-' {
+			self.pos += 1
+		}
+		for self.pos < self.src.Len() {
+			let c = self.src.ByteAt(self.pos)
+			if c >= b'0' && c <= b'9' || c == b'.' || c == b'e' || c == b'E' || c == b'+' || c == b'-' {
+				self.pos += 1
+			} else {
+				break
+			}
+		}
+		let raw = self.src.Slice(start, self.pos)
+		match I64.Parse(raw) {
+			.Some(n) => .Ok(box MiniJsonVal.Int(n))
+			.None => .Ok(box MiniJsonVal.Str(raw))
+		}
+	}
+
+	fun ParseStr(var self) -> String ! String {
+		if self.Peek() != .Some(b'"') { return .Err("expected '\"'") }
+		self.pos += 1
+		let sb = StringBuilder.New()
+		for self.pos < self.src.Len() {
+			let b = self.src.ByteAt(self.pos)
+			if b == b'"' {
+				self.pos += 1
+				return .Ok(sb.Build())
+			}
+			if b == b'\\' {
+				self.pos += 1
+				if self.pos >= self.src.Len() { return .Err("unterminated escape") }
+				let e = self.src.ByteAt(self.pos)
+				self.pos += 1
+				if e == b'"' {
+					sb.AppendByte(b'"')
+				} else if e == b'\\' {
+					sb.AppendByte(b'\\')
+				} else if e == b'/' {
+					sb.AppendByte(b'/')
+				} else if e == b'n' {
+					sb.AppendByte(b'\n')
+				} else if e == b'r' {
+					sb.AppendByte(b'\r')
+				} else if e == b't' {
+					sb.AppendByte(b'\t')
+				} else {
+					sb.AppendByte(e)
+				}
+			} else {
+				sb.AppendByte(b)
+				self.pos += 1
+			}
+		}
+		.Err("unterminated string")
+	}
+
+	fun ParseArr(var self) -> ^MiniJsonVal ! String {
+		self.depth += 1
+		self.pos += 1
+		let items: List[^MiniJsonVal] = []
+		self.SkipWs()
+		if self.Peek() == .Some(b']') {
+			self.pos += 1
+			self.depth -= 1
+			return .Ok(box MiniJsonVal.Arr(items))
+		}
+		for {
+			let item = try self.ParseVal()
+			items.Push(item)
+			self.SkipWs()
+			match self.Peek() {
+				.Some(b',') => {
+					self.pos += 1
+				}
+				.Some(b']') => {
+					self.pos += 1
+					self.depth -= 1
+					return .Ok(box MiniJsonVal.Arr(items))
+				}
+				_ => return .Err("expected ',' or ']'")
+			}
+		}
+		.Err("unterminated array")
+	}
+
+	fun ParseObj(var self) -> ^MiniJsonVal ! String {
+		self.depth += 1
+		self.pos += 1
+		let entries: List[MiniJsonEntry] = []
+		self.SkipWs()
+		if self.Peek() == .Some(b'}') {
+			self.pos += 1
+			self.depth -= 1
+			return .Ok(box MiniJsonVal.Obj(entries))
+		}
+		for {
+			self.SkipWs()
+			let k = try self.ParseStr()
+			self.SkipWs()
+			if self.Peek() != .Some(b':') { return .Err("expected ':'") }
+			self.pos += 1
+			let v = try self.ParseVal()
+			entries.Push(MiniJsonEntry{ key: k; val: v })
+			self.SkipWs()
+			match self.Peek() {
+				.Some(b',') => {
+					self.pos += 1
+				}
+				.Some(b'}') => {
+					self.pos += 1
+					self.depth -= 1
+					return .Ok(box MiniJsonVal.Obj(entries))
+				}
+				_ => return .Err("expected ',' or '}'")
+			}
+		}
+		.Err("unterminated object")
+	}
+}
+
+fun ParseOtlpPartialSuccess(body: String, countField: String) -> OtlpPartialInfo {
+	let trimmed = TrimHttpOws(body)
+	if trimmed.Len() == 0 {
+		return OtlpPartialInfo{ hasPartial: false; rejectedCount: 0; errorMessage: "" }
+	}
+	var p = MiniJsonParser{ src: body; pos: 0; depth: 0 }
+	let root = match p.ParseVal() {
+		.Ok(v) => *v
+		.Err(_) => return OtlpPartialInfo{ hasPartial: false; rejectedCount: 0; errorMessage: "" }
+	}
+	let ps = match root.Get("partialSuccess") {
+		.Some(v) => *v
+		.None => return OtlpPartialInfo{ hasPartial: false; rejectedCount: 0; errorMessage: "" }
+	}
+	var rejected: I64 = 0
+	if let .Some(rv) = ps.Get(countField) {
+		if let .Some(n) = (*rv).AsI64Flexible() {
+			rejected = n
+		}
+	}
+	var msg = ""
+	if let .Some(mv) = ps.Get("errorMessage") {
+		if let .Some(s) = (*mv).AsStr() {
+			msg = s
+		}
+	}
+	let hasPartial = rejected > 0 || msg.Len() > 0
+	OtlpPartialInfo{ hasPartial: hasPartial; rejectedCount: rejected; errorMessage: msg }
+}

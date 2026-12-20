@@ -1,0 +1,614 @@
+//! OTLP/HTTP JSON v1.3 exporter over native `std.net` HTTP/1.1 (`http://`) and system `curl` (`https://`).
+//!
+//! Requires `BuildTarget.HAS_NET`.
+
+@file:When(BuildTarget.HAS_NET)
+
+import std.http
+import std.net
+import std.os
+import std.strings
+
+pub enum OtlpErrorKind {
+	InvalidConfig
+	Transport
+	HttpStatus
+	Parse
+}
+
+def OtlpErrorKind: Eq, ToString {
+	/// Category of an OTLP export error.
+
+	pub fun Eq(self, other: OtlpErrorKind) -> Bool {
+		self.ToString() == other.ToString()
+	}
+
+	pub fun ToString(self) -> String {
+		match self {
+			.InvalidConfig => "invalid_config"
+			.Transport => "transport"
+			.HttpStatus => "http_status"
+			.Parse => "parse"
+		}
+	}
+}
+
+pub struct OtlpError {
+	pub kind: OtlpErrorKind
+	pub status: I64
+	pub message: String
+}
+
+def OtlpError {
+	/// Structured error returned by `OtlpHttpExporter`.
+
+	pub fun InvalidConfig(msg: String) -> OtlpError {
+		OtlpError{ kind: OtlpErrorKind.InvalidConfig; status: 0; message: msg }
+	}
+
+	pub fun Transport(msg: String) -> OtlpError {
+		OtlpError{ kind: OtlpErrorKind.Transport; status: 0; message: msg }
+	}
+
+	pub fun HttpStatus(status: I64, msg: String) -> OtlpError {
+		OtlpError{ kind: OtlpErrorKind.HttpStatus; status: status; message: msg }
+	}
+
+	pub fun Parse(msg: String) -> OtlpError {
+		OtlpError{ kind: OtlpErrorKind.Parse; status: 0; message: msg }
+	}
+
+	/// Returns `true` for transient transport errors and OTLP retryable HTTP statuses (`429`, `502`, `503`, `504`).
+
+	pub fun IsRetryable(self) -> Bool {
+		match self.kind {
+			.Transport => true
+			.HttpStatus => self.status == 429 || self.status == 502 || self.status == 503 || self.status == 504
+			_ => false
+		}
+	}
+
+	/// Formats a human-readable diagnostic message.
+
+	pub fun Format(self) -> String {
+		if self.status > 0 {
+			"otel otlp [" + self.kind.ToString() + " HTTP " + I64ToString(self.status) + "]: " + self.message
+		} else {
+			"otel otlp [" + self.kind.ToString() + "]: " + self.message
+		}
+	}
+}
+
+pub struct ExportResult {
+	pub status: I64
+	pub rejectedCount: I64
+	pub errorMessage: String
+	pub isPartialSuccess: Bool
+}
+
+pub struct OtlpExporterConfig {
+	pub endpoint: String
+	pub tracesPath: String
+	pub metricsPath: String
+	pub headers: Map[String, String]
+	pub timeoutMs: I64
+}
+
+/// Successful HTTP 2xx OTLP export outcome, including optional OTLP `partialSuccess` details.
+
+/// Configuration for `OtlpHttpExporter`.
+
+fun CloneStringMap(src: Map[String, String]) -> Map[String, String] {
+	let dst: Map[String, String] = [:]
+	for k, v in src {
+		dst.Set(k, v)
+	}
+	dst
+}
+
+def OtlpExporterConfig {
+	/// Returns default config pointing to `http://127.0.0.1:4318` (`/v1/traces`, `/v1/metrics`, 10s timeout).
+	pub fun Default() -> OtlpExporterConfig {
+		OtlpExporterConfig.New("http://127.0.0.1:4318")
+	}
+
+	/// Creates a config with a custom OTLP/HTTP base endpoint (e.g. `"http://localhost:4318"`).
+
+	pub fun New(endpoint: String) -> OtlpExporterConfig {
+		let hdrs: Map[String, String] = [:]
+		OtlpExporterConfig{
+			endpoint: endpoint
+			tracesPath: "/v1/traces"
+			metricsPath: "/v1/metrics"
+			headers: hdrs
+			timeoutMs: 10000
+		}
+	}
+
+	/// Builds an `OtlpExporterConfig` from standard OpenTelemetry environment variables:
+	/// `OTEL_EXPORTER_OTLP_ENDPOINT` and `OTEL_EXPORTER_OTLP_HEADERS` (`k1=v1,k2=v2`).
+
+	pub fun FromEnv() -> OtlpExporterConfig {
+		let ep = match os.LookupEnv("OTEL_EXPORTER_OTLP_ENDPOINT") {
+			.Some(v) => if v.Trim() != "" { v.Trim() } else { "http://127.0.0.1:4318" }
+			.None => "http://127.0.0.1:4318"
+		}
+		var cfg = OtlpExporterConfig.New(ep)
+		if let .Some(rawHdrs) = os.LookupEnv("OTEL_EXPORTER_OTLP_HEADERS") {
+			let n = rawHdrs.Len()
+			var start = 0
+			for start <= n {
+				var end = start
+				for end < n && rawHdrs.ByteAt(end) != b',' {
+					end += 1
+				}
+				let item = rawHdrs.Slice(start, end).Trim()
+				if item.Len() > 0 {
+					var eqIdx: I64 = -1
+					var k = 0
+					for k < item.Len() {
+						if item.ByteAt(k) == b'=' {
+							eqIdx = k
+							break
+						}
+						k += 1
+					}
+					if eqIdx > 0 {
+						let hk = item.Slice(0, eqIdx).Trim()
+						let hv = item.Slice(eqIdx + 1, item.Len()).Trim()
+						if hk.Len() > 0 {
+							cfg = cfg.WithHeader(hk, hv)
+						}
+					}
+				}
+				start = end + 1
+			}
+		}
+		cfg
+	}
+
+	/// Adds or replaces an HTTP request header (e.g. `"Authorization"`).
+
+	pub fun WithHeader(self, key: String, value: String) -> OtlpExporterConfig {
+		let next = CloneStringMap(self.headers)
+		next.Set(key, value)
+		OtlpExporterConfig{
+			endpoint: self.endpoint
+			tracesPath: self.tracesPath
+			metricsPath: self.metricsPath
+			headers: next
+			timeoutMs: self.timeoutMs
+		}
+	}
+
+	/// Sets `Authorization: Bearer <token>`.
+
+	pub fun WithBearerToken(self, token: String) -> OtlpExporterConfig {
+		self.WithHeader("Authorization", "Bearer " + token)
+	}
+
+	/// Overrides the socket/request timeout in milliseconds.
+
+	pub fun WithTimeoutMs(self, timeoutMs: I64) -> OtlpExporterConfig {
+		OtlpExporterConfig{
+			endpoint: self.endpoint
+			tracesPath: self.tracesPath
+			metricsPath: self.metricsPath
+			headers: CloneStringMap(self.headers)
+			timeoutMs: timeoutMs
+		}
+	}
+
+	/// Overrides the traces endpoint path (default `"/v1/traces"`).
+
+	pub fun WithTracesPath(self, path: String) -> OtlpExporterConfig {
+		OtlpExporterConfig{
+			endpoint: self.endpoint
+			tracesPath: path
+			metricsPath: self.metricsPath
+			headers: CloneStringMap(self.headers)
+			timeoutMs: self.timeoutMs
+		}
+	}
+
+	/// Overrides the metrics endpoint path (default `"/v1/metrics"`).
+
+	pub fun WithMetricsPath(self, path: String) -> OtlpExporterConfig {
+		OtlpExporterConfig{
+			endpoint: self.endpoint
+			tracesPath: self.tracesPath
+			metricsPath: path
+			headers: CloneStringMap(self.headers)
+			timeoutMs: self.timeoutMs
+		}
+	}
+}
+
+struct OtlpHttpRequest {
+	url: String
+	headers: Map[String, String]
+	body: String
+	timeoutMs: I64
+}
+
+fun JoinEndpointPath(base: String, path: String) -> String {
+	var cleanBase = base.Trim()
+	for cleanBase.Len() > 0 && cleanBase.ByteAt(cleanBase.Len() - 1) == b'/' {
+		cleanBase = cleanBase.Slice(0, cleanBase.Len() - 1)
+	}
+	if path.Len() == 0 { return cleanBase }
+	if cleanBase.EndsWith(path) { return cleanBase }
+	if path.ByteAt(0) == b'/' {
+		cleanBase + path
+	} else {
+		cleanBase + "/" + path
+	}
+}
+
+// ============================================================================
+// HTTP/1.1 Wire Helpers
+// ============================================================================
+
+fun OtlpGetHeaderCI(hdrs: Map[String, String], name: String) -> ?String {
+	for k, v in hdrs {
+		if AsciiEqIgnoreCase(k, name) { return .Some(v) }
+	}
+	.None
+}
+
+fun OtlpIsChunked(hdrs: Map[String, String]) -> Bool {
+	match OtlpGetHeaderCI(hdrs, "Transfer-Encoding") {
+		.Some(v) => v.ToLower().Contains("chunked")
+		.None => false
+	}
+}
+
+fun OtlpFindCrlf(s: String, start: I64) -> I64 {
+	var i = start
+	let limit = s.Len() - 1
+	for i < limit {
+		if s.ByteAt(i) == b'\r' && s.ByteAt(i + 1) == b'\n' { return i }
+		i += 1
+	}
+	-1
+}
+
+fun OtlpFindHeaderEnd(s: String) -> I64 {
+	var i = 0
+	let limit = s.Len() - 3
+	for i < limit {
+		if s.ByteAt(i) == b'\r' && s.ByteAt(i + 1) == b'\n' && s.ByteAt(i + 2) == b'\r' && s.ByteAt(i + 3) == b'\n' {
+			return i
+		}
+		i += 1
+	}
+	-1
+}
+
+fun OtlpHexDigitAny(b: U8) -> I64 {
+	if b >= b'0' && b <= b'9' { return (b - b'0') as I64 }
+	if b >= b'a' && b <= b'f' { return 10 + (b - b'a') as I64 }
+	if b >= b'A' && b <= b'F' { return 10 + (b - b'A') as I64 }
+	-1
+}
+
+fun OtlpParseChunkSize(line: String) -> I64 ! String {
+	var end = line.Len()
+	var i = 0
+	for i < line.Len() {
+		if line.ByteAt(i) == b';' {
+			end = i
+			break
+		}
+		i += 1
+	}
+	let raw = line.Slice(0, end).Trim()
+	if raw.Len() == 0 { return .Err("empty chunk size") }
+	var acc: I64 = 0
+	var k = 0
+	for k < raw.Len() {
+		let d = OtlpHexDigitAny(raw.ByteAt(k))
+		if d < 0 { return .Err("invalid hex chunk size: " + raw) }
+		acc = acc << 4 | d
+		k += 1
+	}
+	.Ok(acc)
+}
+
+fun OtlpDecodeChunkedStream(conn: net.TcpStream, leftover: String) -> String ! OtlpError {
+	var buf = leftover
+	let out = StringBuilder.New()
+	var done = false
+	for !done {
+		let lineEnd = OtlpFindCrlf(buf, 0)
+		if lineEnd < 0 {
+			let chunk = match conn.Recv(8192) {
+				.Ok(c) => c
+				.Err(e) => return .Err(OtlpError.Transport("http recv failed: " + e))
+			}
+			if chunk.Len() == 0 {
+				return .Err(OtlpError.Parse("unexpected EOF in chunked response"))
+			}
+			buf = buf + chunk
+			continue
+		}
+		let sizeLine = buf.Slice(0, lineEnd)
+		let chunkSize = match OtlpParseChunkSize(sizeLine) {
+			.Ok(n) => n
+			.Err(e) => return .Err(OtlpError.Parse(e))
+		}
+		if chunkSize == 0 {
+			done = true
+			break
+		}
+		let dataStart = lineEnd + 2
+		let dataEnd = dataStart + chunkSize
+		for dataEnd + 2 > buf.Len() {
+			let chunk = match conn.Recv(8192) {
+				.Ok(c) => c
+				.Err(e) => return .Err(OtlpError.Transport("http recv failed: " + e))
+			}
+			if chunk.Len() == 0 {
+				return .Err(OtlpError.Parse("truncated chunked response body"))
+			}
+			buf = buf + chunk
+		}
+		out.Append(buf.Slice(dataStart, dataEnd))
+		buf = buf.Slice(dataEnd + 2, buf.Len())
+	}
+	.Ok(out.Build())
+}
+
+fun FormatOtlpHttp11Post(req: OtlpHttpRequest, u: http.ParsedUrl) -> String {
+	let sb = StringBuilder.New()
+	sb.Append("POST ")
+	sb.Append(u.path)
+	sb.Append(" HTTP/1.1\r\nHost: ")
+	sb.Append(u.host)
+	let defaultPort = if u.scheme == "https" { 443 } else { 80 }
+	if u.port != defaultPort {
+		sb.Append(":")
+		sb.AppendI64(u.port)
+	}
+	sb.Append("\r\n")
+	for k, v in req.headers {
+		if AsciiEqIgnoreCase(k, "Host") || AsciiEqIgnoreCase(k, "Content-Length") || AsciiEqIgnoreCase(k, "Connection") {
+			continue
+		}
+		sb.Append(k)
+		sb.Append(": ")
+		sb.Append(v)
+		sb.Append("\r\n")
+	}
+	sb.Append("Content-Length: ")
+	sb.AppendI64(req.body.Len())
+	sb.Append("\r\nConnection: close\r\n\r\n")
+	sb.Append(req.body)
+	sb.Build()
+}
+
+fun OtlpSendAll(conn: net.TcpStream, data: String) -> Unit ! String {
+	var offset = 0
+	for offset < data.Len() {
+		let rem = if offset == 0 { data } else { data.Slice(offset, data.Len()) }
+		let sent = try conn.Send(rem)
+		if sent <= 0 { return .Err("tcp send wrote 0 bytes") }
+		offset += sent
+	}
+	.Ok(.())
+}
+
+fun ExecuteOtlpPlainHttp(req: OtlpHttpRequest, u: http.ParsedUrl) -> http.Response ! OtlpError {
+	let ip = match net.ResolveHost(u.host) {
+		.Ok(addr) => addr
+		.Err(e) => return .Err(OtlpError.Transport("dns resolve failed: " + e))
+	}
+	var conn = match net.TcpStream.Connect(ip, u.port) {
+		.Ok(c) => c
+		.Err(e) => return .Err(OtlpError.Transport("tcp connect failed: " + e))
+	}
+	defer {
+		conn.Close()
+	}
+	if req.timeoutMs > 0 {
+		conn.SetReadTimeoutMs(req.timeoutMs)
+		conn.SetWriteTimeoutMs(req.timeoutMs)
+	}
+	let wire = FormatOtlpHttp11Post(req, u)
+	if let .Err(e) = OtlpSendAll(conn, wire) {
+		return .Err(OtlpError.Transport("http send failed: " + e))
+	}
+
+	var raw = ""
+	var resp = http.Response.New(0, "", "")
+	var leftover = ""
+	var gotHead = false
+	for !gotHead {
+		let sep = OtlpFindHeaderEnd(raw)
+		if sep >= 0 {
+			let headRaw = raw.Slice(0, sep + 4)
+			leftover = raw.Slice(sep + 4, raw.Len())
+			resp = match http.ParseResponse(headRaw) {
+				.Ok(r) => r
+				.Err(e) => return .Err(OtlpError.Parse("http response header: " + e))
+			}
+			gotHead = true
+			break
+		}
+		let chunk = match conn.Recv(4096) {
+			.Ok(c) => c
+			.Err(e) => return .Err(OtlpError.Transport("http recv failed: " + e))
+		}
+		if chunk.Len() == 0 {
+			return .Err(OtlpError.Parse("connection closed before HTTP headers completed"))
+		}
+		raw = raw + chunk
+		if raw.Len() > 65536 {
+			return .Err(OtlpError.Parse("HTTP response headers exceed 64 KiB"))
+		}
+	}
+
+	if OtlpIsChunked(resp.headers) {
+		resp.body = try OtlpDecodeChunkedStream(conn, leftover)
+		return .Ok(resp)
+	}
+
+	if let .Some(clStr) = OtlpGetHeaderCI(resp.headers, "Content-Length") {
+		let need = match I64.Parse(clStr.Trim()) {
+			.Some(n) => if n < 0 { 0 } else { n }
+			.None => 0
+		}
+		let sb = StringBuilder.New()
+		sb.Append(leftover)
+		for sb.Len() < need {
+			let chunk = match conn.Recv(8192) {
+				.Ok(c) => c
+				.Err(e) => return .Err(OtlpError.Transport("http recv failed: " + e))
+			}
+			if chunk.Len() == 0 { break }
+			sb.Append(chunk)
+		}
+		let built = sb.Build()
+		resp.body = if built.Len() > need { built.Slice(0, need) } else { built }
+		return .Ok(resp)
+	}
+
+	let sb = StringBuilder.New()
+	sb.Append(leftover)
+	for {
+		let chunk = match conn.Recv(8192) {
+			.Ok(c) => c
+			.Err(_) => break
+		}
+		if chunk.Len() == 0 { break }
+		sb.Append(chunk)
+	}
+	resp.body = sb.Build()
+	.Ok(resp)
+}
+
+pub struct OtlpHttpExporter {
+	config: OtlpExporterConfig
+}
+
+def OtlpHttpExporter {
+	// ============================================================================
+	// OtlpHttpExporter
+	// ============================================================================
+
+	/// OTLP/HTTP JSON v1.3 exporter supporting `/v1/traces` and `/v1/metrics` over HTTP and HTTPS.
+
+	/// Creates an `OtlpHttpExporter` from `OtlpExporterConfig`.
+	pub fun New(config: OtlpExporterConfig) -> OtlpHttpExporter {
+		OtlpHttpExporter{ config: config }
+	}
+
+	/// Convenience constructor for a base OTLP/HTTP endpoint (e.g. `"http://127.0.0.1:4318"`).
+
+	pub fun WithEndpoint(endpoint: String) -> OtlpHttpExporter {
+		OtlpHttpExporter{ config: OtlpExporterConfig.New(endpoint) }
+	}
+
+	/// Returns the configured `OtlpExporterConfig`.
+
+	pub fun Config(self) -> OtlpExporterConfig {
+		self.config
+	}
+
+	fun BuildHeaders(self) -> Map[String, String] {
+		let hdrs: Map[String, String] = [:]
+		hdrs.Set("Content-Type", "application/json")
+		hdrs.Set("Accept", "application/json")
+		hdrs.Set("User-Agent", "lin-otel/0.1.0")
+		for k, v in self.config.headers {
+			hdrs.Set(k, v)
+		}
+		hdrs
+	}
+
+	fun PostJson(self, url: String, payload: String, partialField: String) -> ExportResult ! OtlpError {
+		if url.Trim() == "" {
+			return .Err(OtlpError.InvalidConfig("OTLP endpoint URL must not be empty"))
+		}
+		let u = match http.ParseUrl(url) {
+			.Ok(parsed) => parsed
+			.Err(e) => return .Err(OtlpError.InvalidConfig("invalid OTLP URL: " + e))
+		}
+		if u.scheme != "http" && u.scheme != "https" {
+			return .Err(OtlpError.InvalidConfig("unsupported OTLP URL scheme: " + u.scheme))
+		}
+		let req = OtlpHttpRequest{
+			url: url
+			headers: self.BuildHeaders()
+			body: payload
+			timeoutMs: self.config.timeoutMs
+		}
+		let resp = if u.scheme == "https" { try ExecuteOtlpHttpsCurl(req) } else { try ExecuteOtlpPlainHttp(req, u) }
+		if resp.status < 200 || resp.status >= 300 {
+			let detail = resp.body.Trim()
+			let msg = if detail != "" { detail } else { resp.statusText }
+			return .Err(OtlpError.HttpStatus(resp.status, msg))
+		}
+		let ps = ParseOtlpPartialSuccess(resp.body, partialField)
+		.Ok(ExportResult{
+			status: resp.status
+			rejectedCount: ps.rejectedCount
+			errorMessage: ps.errorMessage
+			isPartialSuccess: ps.hasPartial
+		})
+	}
+
+	/// Exports a batch of completed spans to `<endpoint>/v1/traces` as OTLP/HTTP JSON.
+
+	pub fun ExportSpans(self, spans: List[SpanData]) -> ExportResult ! OtlpError {
+		if spans.Len() == 0 {
+			return .Ok(ExportResult{
+				status: 200
+				rejectedCount: 0
+				errorMessage: ""
+				isPartialSuccess: false
+			})
+		}
+		let url = JoinEndpointPath(self.config.endpoint, self.config.tracesPath)
+		let body = EncodeTracesJson(spans)
+		self.PostJson(url, body, "rejectedSpans")
+	}
+
+	/// Exports a collected `ResourceMetrics` batch to `<endpoint>/v1/metrics` as OTLP/HTTP JSON.
+
+	pub fun ExportMetrics(self, rm: ResourceMetrics) -> ExportResult ! OtlpError {
+		if rm.scopeMetrics.Len() == 0 {
+			return .Ok(ExportResult{
+				status: 200
+				rejectedCount: 0
+				errorMessage: ""
+				isPartialSuccess: false
+			})
+		}
+		let url = JoinEndpointPath(self.config.endpoint, self.config.metricsPath)
+		let body = EncodeMetricsJson(rm)
+		self.PostJson(url, body, "rejectedDataPoints")
+	}
+
+	/// Drains all pending spans from `provider` in batches of `provider.MaxBatchSize()` and exports them.
+	/// Returns total number of spans submitted.
+
+	pub fun FlushTraces(self, provider: TracerProvider) -> I64 ! OtlpError {
+		let batchSize = provider.MaxBatchSize()
+		var total: I64 = 0
+		for {
+			let batch = provider.DrainBatch(batchSize)
+			if batch.Len() == 0 { break }
+			_ = try self.ExportSpans(batch)
+			total += batch.Len()
+		}
+		.Ok(total)
+	}
+
+	/// Collects all current metrics from `provider` and exports them via `ExportMetrics`.
+
+	pub fun FlushMetrics(self, provider: MeterProvider) -> ExportResult ! OtlpError {
+		let rm = provider.CollectMetrics()
+		self.ExportMetrics(rm)
+	}
+}

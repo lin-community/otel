@@ -1,0 +1,551 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+fun ApproxEq(a: F64, b: F64, eps: F64) -> Bool {
+	let diff = if a > b { a - b } else { b - a }
+	diff <= eps
+}
+
+// ============================================================================
+// 1. W3C Trace Context: TraceId, SpanId, TraceFlags, traceparent, tracestate
+// ============================================================================
+
+@Test
+fun TestTraceIdAndSpanId(t: ^testing.Test) {
+	let zeroT = TraceId.Zero()
+	t.Assert(!zeroT.IsValid(), "zero TraceId must be invalid")
+	t.Equal(zeroT.ToHex(), "00000000000000000000000000000000")
+
+	let zeroS = SpanId.Zero()
+	t.Assert(!zeroS.IsValid(), "zero SpanId must be invalid")
+	t.Equal(zeroS.ToHex(), "0000000000000000")
+
+	// Reject all-zero hex and bytes
+	if let .Ok(_) = TraceId.FromHex("00000000000000000000000000000000") {
+		t.Fail("expected error on all-zero TraceId hex")
+	}
+	if let .Ok(_) = SpanId.FromHex("0000000000000000") {
+		t.Fail("expected error on all-zero SpanId hex")
+	}
+	let zeroBytes16: List[U8] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+	if let .Ok(_) = TraceId.FromBytes(zeroBytes16) {
+		t.Fail("expected error on all-zero TraceId bytes")
+	}
+	let zeroBytes8: List[U8] = [0, 0, 0, 0, 0, 0, 0, 0]
+	if let .Ok(_) = SpanId.FromBytes(zeroBytes8) {
+		t.Fail("expected error on all-zero SpanId bytes")
+	}
+
+	// Reject uppercase hex and wrong lengths
+	if let .Ok(_) = TraceId.FromHex("4BF92F3577B34DA6A3CE929D0E0E4736") {
+		t.Fail("expected error on uppercase TraceId hex")
+	}
+	if let .Ok(_) = SpanId.FromHex("00F067AA0BA902B7") {
+		t.Fail("expected error on uppercase SpanId hex")
+	}
+	if let .Ok(_) = TraceId.FromHex("4bf92f35") {
+		t.Fail("expected error on short TraceId hex")
+	}
+	if let .Ok(_) = SpanId.FromHex("00f067aa") {
+		t.Fail("expected error on short SpanId hex")
+	}
+
+	// Valid hex <-> bytes roundtrip
+	let tid = match TraceId.FromHex("4bf92f3577b34da6a3ce929d0e0e4736") {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("TraceId.FromHex failed: " + e)
+			return
+		}
+	}
+	t.Assert(tid.IsValid(), "parsed TraceId should be valid")
+	t.Equal(tid.ToHex(), "4bf92f3577b34da6a3ce929d0e0e4736")
+	let tBytes = tid.ToBytes()
+	t.Equal(tBytes.Len(), 16)
+	t.Equal(tBytes[0] as I64, 0x4b)
+	t.Equal(tBytes[15] as I64, 0x36)
+	match TraceId.FromBytes(tBytes) {
+		.Ok(tid2) => t.Assert(tid == tid2, "TraceId bytes roundtrip")
+		.Err(e) => t.Fail("TraceId.FromBytes failed: " + e)
+	}
+
+	let sid = match SpanId.FromHex("00f067aa0ba902b7") {
+
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("SpanId.FromHex failed: " + e)
+			return
+		}
+	}
+
+	t.Assert(sid.IsValid(), "parsed SpanId should be valid")
+	t.Equal(sid.ToHex(), "00f067aa0ba902b7")
+	let sBytes = sid.ToBytes()
+	t.Equal(sBytes.Len(), 8)
+	t.Equal(sBytes[0] as I64, 0x00)
+	t.Equal(sBytes[7] as I64, 0xb7)
+	match SpanId.FromBytes(sBytes) {
+		.Ok(sid2) => t.Assert(sid == sid2, "SpanId bytes roundtrip")
+		.Err(e) => t.Fail("SpanId.FromBytes failed: " + e)
+	}
+
+	// CSPRNG generation produces valid unique IDs
+	let r1 = TraceId.Random()
+	let r2 = TraceId.Random()
+	t.Assert(r1.IsValid() && r2.IsValid(), "random TraceIds must be valid")
+	t.Assert(r1 != r2, "random TraceIds should differ")
+	let s1 = SpanId.Random()
+	let s2 = SpanId.Random()
+	t.Assert(s1.IsValid() && s2.IsValid(), "random SpanIds must be valid")
+	t.Assert(s1 != s2, "random SpanIds should differ")
+}
+
+@Test
+fun TestW3cTraceparentValidAndInvalidVectors(t: ^testing.Test) {
+	// Official W3C Trace Context valid vectors
+	let validSampled = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+	match ParseTraceparent(validSampled) {
+		.Ok(ctx) => {
+			t.Assert(ctx.IsValid(), "valid traceparent")
+			t.Assert(ctx.IsSampled(), "sampled flag set")
+			t.Assert(ctx.IsRemote(), "parsed traceparent is remote")
+			t.Equal(ctx.traceId.ToHex(), "4bf92f3577b34da6a3ce929d0e0e4736")
+			t.Equal(ctx.spanId.ToHex(), "00f067aa0ba902b7")
+			t.Equal(ctx.traceFlags.ToHex(), "01")
+			t.Equal(FormatTraceparent(ctx), validSampled)
+		}
+		.Err(e) => t.Fail("ParseTraceparent failed: " + e)
+	}
+
+	// Unsampled + unknown higher flag bits preserved
+	match ParseTraceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-fe") {
+		.Ok(ctx) => {
+			t.Assert(!ctx.IsSampled(), "0xfe has sampled bit clear")
+			t.Equal(ctx.traceFlags.ToHex(), "fe")
+			t.Equal(ctx.traceFlags.WithSampled(true).ToHex(), "ff")
+		}
+		.Err(e) => t.Fail("ParseTraceparent(0xfe) failed: " + e)
+	}
+
+	// Leading & trailing HTTP OWS (space/tab) allowed per RFC 7230 & W3C test suite
+	match ParseTraceparent(" \t00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00\t ") {
+		.Ok(ctx) => {
+			t.Assert(ctx.IsValid(), "OWS-trimmed traceparent should parse")
+			t.Assert(!ctx.IsSampled(), "unsampled")
+		}
+		.Err(e) => t.Fail("OWS traceparent failed: " + e)
+	}
+
+	// Forward-compatible future version (01..fe) with trailing fields
+	match ParseTraceparent("01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-extra-future-field") {
+		.Ok(ctx) => {
+			t.Assert(ctx.IsValid(), "future version with extension should parse")
+			t.Equal(ctx.traceId.ToHex(), "4bf92f3577b34da6a3ce929d0e0e4736")
+			t.Equal(ctx.spanId.ToHex(), "00f067aa0ba902b7")
+		}
+		.Err(e) => t.Fail("future version traceparent failed: " + e)
+	}
+
+	// Official W3C invalid vectors
+	let invalidVectors: List[String] = ["", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-0", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-extra", "ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01", "00-00000000000000000000000000000000-00f067aa0ba902b7-01", "00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01", "00-4BF92F3577B34DA6A3CE929D0E0E4736-00f067aa0ba902b7-01", "00-4bf92f3577b34da6a3ce929d0e0e4736-00F067AA0BA902B7-01", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-0F", "00_4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01", "00-4bf92f3577b34da6a3ce929d0e0e473g-00f067aa0ba902b7-01", "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-", "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01x", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01\n", "00-4bf92f3577b34da6a3ce929d0e0e4736 00f067aa0ba902b7-01"]
+	var i = 0
+	for i < invalidVectors.Len() {
+		if let .Ok(_) = ParseTraceparent(invalidVectors[i]) {
+			t.Fail("expected ParseTraceparent to reject invalid vector #" + I64ToString(i) + ": " + invalidVectors[i])
+		}
+		i += 1
+	}
+}
+
+@Test
+fun TestW3cTraceStateAndHeaderPropagation(t: ^testing.Test) {
+	// Valid tracestate with simple + multi-tenant keys, OWS, and empty members
+	let raw = " , rojo=00f067aa0ba902b7 , 1a-tenant@vendor=val_1 , congo=t61rcWkgMzE , "
+	let ts = match TraceState.Parse(raw) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("TraceState.Parse failed: " + e)
+			return
+		}
+	}
+	t.Equal(ts.Len(), 3)
+	t.Assert(ts.Get("rojo") == .Some("00f067aa0ba902b7"), "get rojo")
+	t.Assert(ts.Get("1a-tenant@vendor") == .Some("val_1"), "get multi-tenant")
+	t.Equal(ts.Format(), "rojo=00f067aa0ba902b7,1a-tenant@vendor=val_1,congo=t61rcWkgMzE")
+
+	// Set moves updated key to front per W3C spec
+	let ts2 = match ts.Set("congo", "updated") {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("TraceState.Set failed: " + e)
+			return
+		}
+	}
+	t.Equal(ts2.Format(), "congo=updated,rojo=00f067aa0ba902b7,1a-tenant@vendor=val_1")
+	let ts3 = ts2.Delete("rojo")
+	t.Equal(ts3.Format(), "congo=updated,1a-tenant@vendor=val_1")
+
+	// TraceState.Set rejects trailing space in value per W3C nblk-chr rule
+	if let .Ok(_) = ts3.Set("vendor", "trailing ") {
+		t.Fail("expected TraceState.Set to reject trailing space in value")
+	}
+
+	// Invalid tracestate header vectors
+	let badStates: List[String] = ["Upper=1", "1bad=1", "a@b@c=1", "a@=1", "@sys=1", "a=tab\tinside", "a=bad=eq", "a=1,a=2", "noequals", "k="]
+	var bi = 0
+	for bi < badStates.Len() {
+		if let .Ok(_) = TraceState.Parse(badStates[bi]) {
+			t.Fail("expected TraceState.Parse to reject: " + badStates[bi])
+		}
+		bi += 1
+	}
+
+	// Inject & case-insensitive Extract
+	let tid = match TraceId.FromHex("4bf92f3577b34da6a3ce929d0e0e4736") {
+		.Ok(v) => v
+		.Err(_) => TraceId.Zero()
+	}
+	let sid = match SpanId.FromHex("00f067aa0ba902b7") {
+		.Ok(v) => v
+		.Err(_) => SpanId.Zero()
+	}
+	let ctx = SpanContext.New(tid, sid, TraceFlags.Sampled(), ts3, false)
+	let outHdrs: Map[String, String] = [:]
+	InjectHeaders(ctx, outHdrs)
+	t.Equal(outHdrs.GetOr("traceparent", ""), "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+	t.Equal(outHdrs.GetOr("tracestate", ""), "congo=updated,1a-tenant@vendor=val_1")
+
+	// Case-insensitive lookup
+	let inHdrs: Map[String, String] = [:]
+	inHdrs.Set("TraceParent", outHdrs.GetOr("traceparent", ""))
+	inHdrs.Set("TRACESTATE", outHdrs.GetOr("tracestate", ""))
+	let extracted = ExtractHeaders(inHdrs)
+	t.Assert(extracted.IsValid(), "extracted context valid")
+	t.Assert(extracted.IsRemote(), "extracted context remote")
+	t.Assert(extracted.traceId == tid, "extracted traceId")
+	t.Assert(extracted.spanId == sid, "extracted spanId")
+	t.Equal(extracted.traceState.Format(), "congo=updated,1a-tenant@vendor=val_1")
+
+	// Invalid tracestate does NOT invalidate valid traceparent
+	let partialBadHdrs: Map[String, String] = [:]
+	partialBadHdrs.Set("TRACEPARENT", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+	partialBadHdrs.Set("tracestate", "INVALID_KEY=1")
+	let extracted2 = ExtractHeaders(partialBadHdrs)
+	t.Assert(extracted2.IsValid(), "valid traceparent survives invalid tracestate")
+	t.Assert(extracted2.traceState.IsEmpty(), "invalid tracestate discarded")
+
+	// Invalid context is not injected
+	let emptyHdrs: Map[String, String] = [:]
+	InjectHeaders(SpanContext.Empty(), emptyHdrs)
+	t.Equal(emptyHdrs.Len(), 0)
+}
+
+// ============================================================================
+// 2. Attributes, Resource, InstrumentationScope
+// ============================================================================
+
+@Test
+fun TestAttributesAndResource(t: ^testing.Test) {
+	let res = Resource.New("checkout-api").WithServiceVersion("1.2.3").WithAttribute(Attribute.Str("deployment.environment", "prod")).WithAttribute(Attribute.Int("process.pid", 4242))
+
+	t.Equal(res.ServiceName(), "checkout-api")
+	t.Equal(res.ServiceVersion(), "1.2.3")
+	t.Assert(res.Get("process.pid") == .Some(AttrValue.Int(4242)), "resource int attr")
+
+	let override = Resource.New("checkout-v2").WithAttribute(Attribute.Bool("canary", true))
+	let merged = res.Merge(override)
+	t.Equal(merged.ServiceName(), "checkout-v2")
+	t.Equal(merged.ServiceVersion(), "1.2.3")
+	t.Assert(merged.Get("canary") == .Some(AttrValue.Bool(true)), "merged attr")
+
+	let scope = InstrumentationScope.New("lin.http.server", "0.1.0").WithAttribute(Attribute.Str("layer", "edge"))
+	t.Equal(scope.name, "lin.http.server")
+	t.Equal(scope.version, "0.1.0")
+	t.Equal(scope.attributes.Len(), 1)
+}
+
+// ============================================================================
+// 3. Tracing SDK: Span lifecycle, Propagation, Sampler, Batching
+// ============================================================================
+
+@Test
+fun TestTracingLifecycleAndParentChildPropagation(t: ^testing.Test) {
+	let mem = MemorySpanExporter.New()
+	let res = Resource.New("order-service").WithServiceVersion("2.0.0")
+	let tp = TracerProvider.New(res).WithMemoryExporter(mem)
+	let tracer = tp.TracerWithVersion("order.handler", "0.1.0")
+
+	// Simulate incoming W3C traceparent
+	let incomingHdrs: Map[String, String] = [:]
+	incomingHdrs.Set("Traceparent", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+	incomingHdrs.Set("Tracestate", "vendor=abc")
+	let parentCtx = ExtractHeaders(incomingHdrs)
+
+	let serverOpts = SpanOptions.Default().WithKind(SpanKind.Server).WithAttributes([Attribute.Str("http.request.method", "POST"), Attribute.Int("http.response.status_code", 201)]).WithStartTimeUnixNanos(1710000000000000000)
+
+	let serverSpan = tracer.StartSpanFromContextWithOptions("POST /orders", parentCtx, serverOpts)
+	t.Assert(serverSpan.IsRecording(), "server span should be recording")
+	t.Equal(serverSpan.Context().traceId.ToHex(), "4bf92f3577b34da6a3ce929d0e0e4736")
+	t.Equal(serverSpan.Context().traceState.Format(), "vendor=abc")
+
+	// Start child client span
+	let childSpan = tracer.StartChildSpanWithOptions("SELECT orders", serverSpan, SpanOptions.Default().WithKind(SpanKind.Client).WithStartTimeUnixNanos(1710000000010000000))
+	childSpan.SetAttribute(Attribute.Str("db.system", "postgresql"))
+	childSpan.AddEventAt("cache.miss", 1710000000015000000, [Attribute.Str("cache.key", "order:99")])
+	childSpan.RecordError("connection reset")
+	childSpan.SetStatus(SpanStatus.Error("db error"))
+	// Ok overrides Error per OTel spec, and Error cannot override Ok
+	childSpan.SetStatus(SpanStatus.Ok)
+	childSpan.SetStatus(SpanStatus.Error("ignored after Ok"))
+	childSpan.EndAt(1710000000025000000)
+
+	// Post-end mutators & second End() must be ignored
+	t.Assert(!childSpan.IsRecording(), "ended span must not be recording")
+	childSpan.SetName("mutated-after-end")
+	childSpan.SetAttribute(Attribute.Str("late", "ignored"))
+	childSpan.EndAt(1710000000099000000)
+
+	serverSpan.SetStatus(SpanStatus.Ok)
+	serverSpan.EndAt(1710000000050000000)
+
+	t.Equal(mem.Len(), 2)
+	let exported = mem.Spans()
+	let childData = exported[0]
+	let serverData = exported[1]
+
+	t.Equal(childData.name, "SELECT orders")
+	t.Equal(childData.context.traceId.ToHex(), "4bf92f3577b34da6a3ce929d0e0e4736")
+	t.Assert(childData.parentSpanId == serverSpan.Context().spanId, "child parentSpanId matches server spanId")
+	t.Assert(childData.kind == SpanKind.Client, "child kind Client")
+	t.Assert(childData.status == SpanStatus.Ok, "Ok precedence preserved")
+	t.Equal(childData.events.Len(), 2)
+	t.Equal(childData.events[0].name, "cache.miss")
+	t.Equal(childData.events[1].name, "exception")
+	t.Equal(childData.endTimeUnixNanos, 1710000000025000000)
+
+	t.Equal(serverData.name, "POST /orders")
+	t.Equal(serverData.parentSpanId.ToHex(), "00f067aa0ba902b7")
+	t.Assert(serverData.kind == SpanKind.Server, "server kind Server")
+	t.Assert(serverData.status == SpanStatus.Ok, "server status Ok")
+}
+
+@Test
+fun TestSamplersAndBatchQueueing(t: ^testing.Test) {
+	// AlwaysOff drops all spans
+	let memOff = MemorySpanExporter.New()
+	let tpOff = TracerProvider.New(Resource.New("svc")).WithSampler(Sampler.AlwaysOff).WithMemoryExporter(memOff)
+	let trOff = tpOff.Tracer("t")
+	let spOff = trOff.StartSpan("dropped")
+	t.Assert(!spOff.IsRecording(), "AlwaysOff span not recording")
+	t.Assert(!spOff.Context().IsSampled(), "AlwaysOff sampled flag false")
+	spOff.End()
+	t.Equal(memOff.Len(), 0)
+
+	// TraceIdRatio boundaries & determinism
+	let fixedTid = match TraceId.FromHex("4bf92f3577b34da6a3ce929d0e0e4736") {
+		.Ok(v) => v
+		.Err(_) => TraceId.Zero()
+	}
+	t.Assert(!Sampler.TraceIdRatio(0.0).ShouldSample(SpanContext.Empty(), fixedTid), "ratio 0.0 never samples")
+	t.Assert(Sampler.TraceIdRatio(1.0).ShouldSample(SpanContext.Empty(), fixedTid), "ratio 1.0 always samples")
+	let half = Sampler.TraceIdRatio(0.5)
+	let firstDecision = half.ShouldSample(SpanContext.Empty(), fixedTid)
+	t.Assert(half.ShouldSample(SpanContext.Empty(), fixedTid) == firstDecision, "ratio sampler must be deterministic")
+
+	// Statistical check across 200 distinct trace IDs with ratio 0.5
+	var sampledCount: I64 = 0
+	var i: I64 = 0
+	for i < 200 {
+		let tid = match TraceId.FromU64Pair(1 as U64, (i as U64 + 1 as U64) * 0x9E3779B97F4A7C15 as U64) {
+			.Ok(v) => v
+			.Err(_) => TraceId.Random()
+		}
+		if half.ShouldSample(SpanContext.Empty(), tid) {
+			sampledCount += 1
+		}
+		i += 1
+	}
+	t.Assert(sampledCount > 60 && sampledCount < 140, "50% ratio should sample roughly half")
+
+	// Queueing, maxQueueSize, and batch FlushWith
+	let tpBatch = TracerProvider.New(Resource.New("batch-svc")).WithMaxBatchSize(2).WithMaxQueueSize(3)
+	let trBatch = tpBatch.Tracer("batch")
+	var k = 0
+	for k < 5 {
+		let sp = trBatch.StartSpan("op-" + I64ToString(k))
+		sp.End()
+		k += 1
+	}
+	t.Equal(tpBatch.PendingCount(), 3)
+	t.Equal(tpBatch.DroppedCount(), 2)
+
+	let batches = box TraceI64Slot{ val: 0 }
+	let seenNames: List[String] = []
+	match tpBatch.FlushWith((batch: List[SpanData]) => {
+		batches.val += 1
+		var j = 0
+		for j < batch.Len() {
+			seenNames.Push(batch[j].name)
+			j += 1
+		}
+		.Ok(.())
+	}) {
+		.Ok(n) => {
+			t.Equal(n, 3)
+			t.Equal(batches.val, 2)
+			t.Equal(tpBatch.PendingCount(), 0)
+			t.Equal(seenNames.Len(), 3)
+			t.Equal(seenNames[0], "op-0")
+			t.Equal(seenNames[2], "op-2")
+		}
+		.Err(e) => t.Fail("FlushWith failed: " + e)
+	}
+}
+
+// ============================================================================
+// 4. Metrics SDK: Counter, UpDownCounter, Gauge, Histogram
+// ============================================================================
+
+@Test
+fun TestMetricsSdkAggregation(t: ^testing.Test) {
+	let res = Resource.New("metrics-svc").WithServiceVersion("0.5.0")
+	let mp = MeterProvider.NewWithStartTime(res, 1710000000000000000)
+	let meter = mp.MeterWithVersion("app.http", "1.0.0")
+
+	let reqs = meter.Counter("http.server.requests", "Total HTTP requests", "1")
+	let active = meter.UpDownCounter("http.server.active_requests", "In-flight requests", "1")
+	let memMb = meter.Gauge("process.memory.mb", "Memory usage", "MiB")
+	let lat = meter.HistogramWithBounds("http.server.duration", "Request latency", "ms", [100.0, 10.0, 50.0, 10.0])
+
+	// Counter: order-independent attributes, negative/NaN ignored
+	reqs.Inc([Attribute.Str("method", "GET"), Attribute.Int("status", 200)])
+	reqs.Add(4.0, [Attribute.Int("status", 200), Attribute.Str("method", "GET")])
+	reqs.Add(-10.0, [Attribute.Str("method", "GET"), Attribute.Int("status", 200)])
+	var zero = 0.0
+	reqs.Add(zero / zero, [Attribute.Str("method", "GET"), Attribute.Int("status", 200)])
+	t.Assert(ApproxEq(reqs.Get([Attribute.Str("method", "GET"), Attribute.Int("status", 200)]), 5.0, 1e-9), "counter sum == 5")
+
+	// UpDownCounter
+	active.Add(3.0, [Attribute.Str("route", "/items")])
+	active.Add(-1.0, [Attribute.Str("route", "/items")])
+	t.Assert(ApproxEq(active.Get([Attribute.Str("route", "/items")]), 2.0, 1e-9), "updown == 2")
+
+	// Gauge overwrites
+	memMb.Set(128.5, [])
+	memMb.Set(142.25, [])
+	t.Assert(ApproxEq(memMb.Get([]), 142.25, 1e-9), "gauge == 142.25")
+
+	// Histogram with sanitized sorted bounds [10.0, 50.0, 100.0] -> 4 buckets: (-inf,10], (10,50], (50,100], (100,+inf)
+	let hAttrs = [Attribute.Str("route", "/items")]
+	lat.Record(5.0, hAttrs)
+	lat.Record(10.0, hAttrs)
+	lat.Record(25.0, hAttrs)
+	lat.Record(200.0, hAttrs)
+
+	let rm = mp.CollectMetricsAt(1710000060000000000)
+	t.Equal(rm.resource.ServiceName(), "metrics-svc")
+	t.Equal(rm.scopeMetrics.Len(), 1)
+	let sm = rm.scopeMetrics[0]
+	t.Equal(sm.scope.name, "app.http")
+	t.Equal(sm.metrics.Len(), 4)
+
+	// Verify histogram data point
+	let hm = sm.metrics[3]
+	t.Equal(hm.name, "http.server.duration")
+	match hm.data {
+		.Histogram(pts) => {
+			t.Equal(pts.Len(), 1)
+			let pt = pts[0]
+			t.Equal(pt.count, 4)
+			t.Assert(ApproxEq(pt.sum, 240.0, 1e-9), "hist sum == 240")
+			t.Assert(pt.hasMinMax, "hasMinMax true")
+			t.Assert(ApproxEq(pt.min, 5.0, 1e-9), "hist min == 5")
+			t.Assert(ApproxEq(pt.max, 200.0, 1e-9), "hist max == 200")
+			t.Equal(pt.explicitBounds.Len(), 3)
+			t.Equal(pt.bucketCounts.Len(), 4)
+			// 5.0 and 10.0 -> bucket 0; 25.0 -> bucket 1; none in (50,100]; 200.0 -> bucket 3
+			t.Equal(pt.bucketCounts[0], 2)
+			t.Equal(pt.bucketCounts[1], 1)
+			t.Equal(pt.bucketCounts[2], 0)
+			t.Equal(pt.bucketCounts[3], 1)
+		}
+		_ => t.Fail("expected Histogram MetricData")
+	}
+}
+
+// ============================================================================
+// 5. OTLP/HTTP JSON v1.3 Golden Schema Validation
+// ============================================================================
+
+@Test
+fun TestOtlpJsonGoldenSchema(t: ^testing.Test) {
+	let tid = match TraceId.FromHex("0102030405060708090a0b0c0d0e0f10") {
+		.Ok(v) => v
+		.Err(_) => TraceId.Zero()
+	}
+	let sid = match SpanId.FromHex("1112131415161718") {
+		.Ok(v) => v
+		.Err(_) => SpanId.Zero()
+	}
+	let linkSid = match SpanId.FromHex("2122232425262728") {
+		.Ok(v) => v
+		.Err(_) => SpanId.Zero()
+	}
+	let ts = match TraceState.Parse("rojo=1") {
+		.Ok(v) => v
+		.Err(_) => TraceState.Empty()
+	}
+	let res = Resource.New("golden-svc").WithServiceVersion("1.0.0")
+	let scope = InstrumentationScope.New("golden.tracer", "0.1.0")
+	let sp = SpanData{
+		context: SpanContext.New(tid, sid, TraceFlags.Sampled(), ts, false)
+		parentSpanId: SpanId.Zero()
+		name: "GET \"/items\""
+		kind: SpanKind.Server
+		startTimeUnixNanos: 1710000000000000000
+		endTimeUnixNanos: 1710000000050000000
+		attributes: [Attribute.Str("http.method", "GET"), Attribute.Bool("http.tls", true), Attribute.Int("http.status", 200), Attribute.Float("sample.rate", 0.5), Attribute.StrArray("tags", ["a", "b"]), Attribute.IntArray("ports", [80, 443])]
+		events: [SpanEvent.New("started", 1710000000010000000, [Attribute.Str("phase", "init")])]
+		links: [SpanLink.New(SpanContext.New(tid, linkSid, TraceFlags.Sampled(), TraceState.Empty(), true), [])]
+		status: SpanStatus.Error("boom")
+		resource: res
+		scope: scope
+	}
+
+	let traceJson = EncodeTracesJson([sp])
+	t.Assert(traceJson.Contains("\"resourceSpans\":["), "has resourceSpans")
+	t.Assert(traceJson.Contains("\"scopeSpans\":["), "has scopeSpans")
+	t.Assert(traceJson.Contains("\"traceId\":\"0102030405060708090a0b0c0d0e0f10\""), "hex traceId")
+	t.Assert(traceJson.Contains("\"spanId\":\"1112131415161718\""), "hex spanId")
+	t.Assert(!traceJson.Contains("\"parentSpanId\""), "root span omits parentSpanId")
+	t.Assert(traceJson.Contains("\"traceState\":\"rojo=1\""), "traceState encoded")
+	t.Assert(traceJson.Contains("\"name\":\"GET \\\"/items\\\"\""), "escaped span name")
+	t.Assert(traceJson.Contains("\"kind\":2"), "SERVER kind == 2")
+	t.Assert(traceJson.Contains("\"startTimeUnixNano\":\"1710000000000000000\""), "uint64 start as string")
+	t.Assert(traceJson.Contains("\"endTimeUnixNano\":\"1710000000050000000\""), "uint64 end as string")
+	t.Assert(traceJson.Contains("{\"key\":\"http.status\",\"value\":{\"intValue\":\"200\"}}"), "int64 AnyValue as string")
+	t.Assert(traceJson.Contains("{\"key\":\"http.tls\",\"value\":{\"boolValue\":true}}"), "bool AnyValue")
+	t.Assert(traceJson.Contains("{\"key\":\"sample.rate\",\"value\":{\"doubleValue\":0.5}}"), "double AnyValue")
+	t.Assert(traceJson.Contains("{\"key\":\"tags\",\"value\":{\"arrayValue\":{\"values\":[{\"stringValue\":\"a\"},{\"stringValue\":\"b\"}]}}}"), "str array AnyValue")
+	t.Assert(traceJson.Contains("{\"key\":\"ports\",\"value\":{\"arrayValue\":{\"values\":[{\"intValue\":\"80\"},{\"intValue\":\"443\"}]}}}"), "int array AnyValue")
+	t.Assert(traceJson.Contains("\"status\":{\"code\":2,\"message\":\"boom\"}"), "error status")
+
+	// Metrics golden schema
+	let mp = MeterProvider.NewWithStartTime(res, 1710000000000000000)
+	let meter = mp.MeterWithVersion("golden.meter", "0.1.0")
+	meter.Counter("req.count", "Requests", "1").Add(7.0, [Attribute.Str("env", "test")])
+	meter.Gauge("mem.bytes", "Memory", "By").Set(512.0, [])
+	meter.HistogramWithBounds("rpc.ms", "Latency", "ms", [10.0, 50.0]).Record(25.0, [])
+
+	let metricsJson = EncodeMetricsJson(mp.CollectMetricsAt(1710000005000000000))
+	t.Assert(metricsJson.Contains("\"resourceMetrics\":["), "has resourceMetrics")
+	t.Assert(metricsJson.Contains("\"scopeMetrics\":["), "has scopeMetrics")
+	t.Assert(metricsJson.Contains("\"sum\":{\"dataPoints\":["), "has sum")
+	t.Assert(metricsJson.Contains("\"aggregationTemporality\":2,\"isMonotonic\":true"), "cumulative monotonic sum")
+	t.Assert(metricsJson.Contains("\"gauge\":{\"dataPoints\":["), "has gauge")
+	t.Assert(metricsJson.Contains("\"histogram\":{\"dataPoints\":["), "has histogram")
+	t.Assert(metricsJson.Contains("\"count\":\"1\""), "histogram count as string")
+	t.Assert(metricsJson.Contains("\"bucketCounts\":[\"0\",\"1\",\"0\"]"), "histogram bucketCounts as string array")
+	t.Assert(metricsJson.Contains("\"explicitBounds\":[10,50]") || metricsJson.Contains("\"explicitBounds\":[10.0,50.0]"), "histogram explicitBounds")
+}

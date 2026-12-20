@@ -1,0 +1,139 @@
+# otel
+
+Pure-Lin, zero-dependency OpenTelemetry SDK (W3C Trace Context, Tracing, Metrics) and OTLP/HTTP JSON v1.3 exporter for the [Lin](https://github.com/linlang-dev/lin) programming language.
+
+## Features
+
+- **100% Pure Lin (`[pure]`), Zero External Dependencies**: No `std.ffi`, `@Extern`, or `@Link` anywhere in the package. Core W3C Trace Context, Tracing SDK, Metrics SDK, and OTLP/HTTP JSON v1.3 encoders are target-independent.
+- **W3C Trace Context Level 1 (`traceparent` & `tracestate`)**:
+  - `TraceId` (16-byte / 32-char lowercase hex, rejects all-zero, CSPRNG via `std.rand`)
+  - `SpanId` (8-byte / 16-char lowercase hex, rejects all-zero, CSPRNG via `std.rand`)
+  - `TraceFlags` (sampled bit `0x01`, preserves unknown flag bits)
+  - `TraceState` (ordered key-value list with strict W3C key/multi-tenant/value/duplicate/max-32 validation)
+  - `SpanContext`, `ParseTraceparent` (v00 & forward-compatible v01..fe), `FormatTraceparent`, `InjectHeaders`, `ExtractHeaders` (case-insensitive HTTP header lookup)
+- **Attributes, Resource & InstrumentationScope**:
+  - Typed `AttrValue` (`Str`, `Bool`, `Int(I64)`, `Float(F64)`, `StrArray`, `IntArray`) and `Attribute`
+  - `Resource` (`service.name`, `service.version`, custom attributes, `Merge`) and `InstrumentationScope`
+- **Tracing API & SDK**:
+  - `SpanKind` (`Internal`, `Server`, `Client`, `Producer`, `Consumer`), `SpanStatus` (`Unset`, `Ok`, `Error(msg)` with OTel precedence rules), `SpanEvent`, `SpanLink`
+  - Concurrency-safe `Span` (`SetAttribute`, `AddEvent`, `RecordError`, `RecordErrorTyped`, `SetStatus`, `End`, `EndAt`) with UTC nanosecond timestamps via `std.time.SystemTime`
+  - `Tracer` (`StartSpan`, `StartChildSpan`, `StartSpanFromContext`, `*WithOptions`) and `TracerProvider`
+  - `Sampler` (`AlwaysOn`, `AlwaysOff`, deterministic `TraceIdRatio(F64)`)
+  - `MemorySpanExporter` for testing, bounded pending queue, `DrainBatch`, `DrainAll`, and `FlushWith`
+- **Metrics API & SDK**:
+  - `Counter` (monotonic cumulative sum), `UpDownCounter` (non-monotonic cumulative sum), `Gauge` (last value), and `Histogram` (configurable explicit bucket boundaries with `count`, `sum`, `min`, `max`, and per-bucket `bucketCounts`)
+  - `Meter`, `MeterProvider`, and `CollectMetrics()` with order-independent canonical attribute series keys
+- **OTLP/HTTP JSON v1.3 Exporter (`@file:When(BuildTarget.HAS_NET)`)**:
+  - Spec-compliant Protobuf-JSON encoding for `/v1/traces` (`ExportTraceServiceRequest`) and `/v1/metrics` (`ExportMetricsServiceRequest`), including uint64 nanosecond timestamps as JSON strings, lowercase hex `traceId`/`spanId`, and typed `anyValue`
+  - Native `std.net` HTTP/1.1 POST transport for `http://` endpoints and system `curl` via `std.process.Command` (zero shell interpolation) for `https://` endpoints
+  - Custom headers (`Authorization`, tenant headers), `OtlpExporterConfig.FromEnv()` (`OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_EXPORTER_OTLP_HEADERS`), retry classification, and OTLP `partialSuccess` response parsing
+
+## Installation
+
+```toml
+[dependencies]
+"lin-community/otel" = "0.1.0"
+```
+
+```bash
+lin fetch
+```
+
+## Usage
+
+### W3C Trace Context Propagation
+
+```lin
+import otel
+
+pub fun HandleRequest(incomingHeaders: Map[String, String]) {
+	let parentCtx = otel.ExtractHeaders(incomingHeaders)
+	let res = otel.Resource.New("edge-gateway").WithServiceVersion("1.0.0")
+	let tp = otel.TracerProvider.New(res)
+	let tracer = tp.TracerWithVersion("edge.http", "1.0.0")
+
+	let span = tracer.StartSpanFromContextWithOptions(
+		"GET /v1/orders",
+		parentCtx,
+		otel.SpanOptions.Default().WithKind(otel.SpanKind.Server),
+	)
+	defer span.End()
+
+	let downstreamHeaders: Map[String, String] = [:]
+	otel.InjectHeaders(span.Context(), downstreamHeaders)
+	span.SetStatus(otel.SpanStatus.Ok)
+}
+```
+
+### Tracing, Metrics & OTLP/HTTP Export
+
+```lin
+import otel
+
+pub fun Main() -> I64 {
+	let resource = otel.Resource.New("checkout-service")
+		.WithServiceVersion("0.1.0")
+		.WithAttribute(otel.Attribute.Str("deployment.environment", "production"))
+
+	// Tracing
+	let tp = otel.TracerProvider.New(resource).WithSampler(otel.Sampler.AlwaysOn)
+	let tracer = tp.TracerWithVersion("checkout.api", "0.1.0")
+	let root = tracer.StartSpanWithOptions(
+		"POST /checkout",
+		otel.SpanOptions.Default().WithKind(otel.SpanKind.Server),
+	)
+	let db = tracer.StartChildSpanWithOptions(
+		"INSERT orders",
+		root,
+		otel.SpanOptions.Default().WithKind(otel.SpanKind.Client),
+	)
+	db.SetAttribute(otel.Attribute.Str("db.system", "postgresql"))
+	db.AddEvent("query.done", [otel.Attribute.Int("rows", 1)])
+	db.SetStatus(otel.SpanStatus.Ok)
+	db.End()
+	root.SetStatus(otel.SpanStatus.Ok)
+	root.End()
+
+	// Metrics
+	let mp = otel.MeterProvider.New(resource)
+	let meter = mp.MeterWithVersion("checkout.metrics", "0.1.0")
+	let reqs = meter.Counter("http.server.requests", "Total HTTP requests", "1")
+	let latency = meter.HistogramWithBounds("http.server.duration", "Request latency", "ms", [10.0, 50.0, 100.0, 500.0])
+	reqs.Inc([otel.Attribute.Str("route", "/checkout")])
+	latency.Record(42.5, [otel.Attribute.Str("route", "/checkout")])
+
+	// OTLP/HTTP JSON Export (e.g. OpenTelemetry Collector on :4318)
+	let exporter = otel.OtlpHttpExporter.New(
+		otel.OtlpExporterConfig.New("http://127.0.0.1:4318").WithTimeoutMs(5000),
+	)
+	if let .Err(e) = exporter.FlushTraces(tp) {
+		Println(e.Format())
+		return 1
+	}
+	if let .Err(e) = exporter.FlushMetrics(mp) {
+		Println(e.Format())
+		return 1
+	}
+	0
+}
+```
+
+## Testing
+
+Default tests are 100% offline and include a loopback HTTP OTLP server test:
+
+```bash
+lin fmt --check
+lin check --deny-warnings
+lin test --no-cache
+```
+
+To also execute the live OpenTelemetry Collector integration test against a local OTLP/HTTP Collector (e.g. `otel/opentelemetry-collector` listening on `:14318`):
+
+```bash
+LIN_OTEL_TEST_ENDPOINT=http://127.0.0.1:14318 lin test --no-cache
+```
+
+## License
+
+Apache-2.0

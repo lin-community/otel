@@ -1,0 +1,170 @@
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_NET)
+
+import std.http
+import std.net
+import std.os
+import std.testing
+
+// ============================================================================
+// Loopback HTTP OTLP Export Test (100% offline)
+// ============================================================================
+
+@Test
+fun TestLoopbackOtlpHttpExport(t: ^testing.Test) {
+	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("TcpListener.Listen failed: " + e)
+			return
+		}
+	}
+	defer {
+		listener.Close()
+	}
+	let port = listener.Port()
+
+	let srv = spawn {
+
+		// 1. POST /v1/traces -> 200 OK {}
+		_ = http.ServeOne(listener, (req: http.Request) => {
+			let ct = req.headers.GetOr("Content-Type", "")
+			let auth = req.headers.GetOr("Authorization", "")
+			let custom = req.headers.GetOr("X-Tenant", "")
+			if req.method != "POST" || req.path != "/v1/traces" || ct != "application/json" || auth != "Bearer otlp-secret" || custom != "lin" {
+				return http.Response.New(400, "Bad Request", "{\"error\":\"unexpected trace request headers\"}")
+			}
+			if !req.body.Contains("\"resourceSpans\"") || !req.body.Contains("\"service.name\"") || !req.body.Contains("\"loopback-span\"") {
+				return http.Response.New(400, "Bad Request", "{\"error\":\"missing trace payload fields\"}")
+			}
+			http.Response.Json("{}")
+		})
+
+		// 2. POST /v1/metrics -> 200 OK with partialSuccess
+		_ = http.ServeOne(listener, (req: http.Request) => {
+			if req.method != "POST" || req.path != "/v1/metrics" {
+				return http.Response.New(404, "Not Found", "{\"error\":\"wrong path\"}")
+			}
+			if !req.body.Contains("\"resourceMetrics\"") || !req.body.Contains("\"http.requests\"") {
+				return http.Response.New(400, "Bad Request", "{\"error\":\"missing metrics payload\"}")
+			}
+			http.Response.Json("{\"partialSuccess\":{\"rejectedDataPoints\":\"2\",\"errorMessage\":\"two points dropped\"}}")
+		})
+
+		// 3. POST /v1/traces -> 429 Too Many Requests (retryable)
+		_ = http.ServeOne(listener, (req: http.Request) => {
+			_ = req
+			http.Response.New(429, "Too Many Requests", "rate limited")
+		})
+	}
+
+	let cfg = OtlpExporterConfig.New("http://127.0.0.1:" + I64ToString(port)).WithBearerToken("otlp-secret").WithHeader("X-Tenant", "lin").WithTimeoutMs(5000)
+	let exporter = OtlpHttpExporter.New(cfg)
+
+	// 1. FlushTraces
+	let tp = TracerProvider.New(Resource.New("loopback-svc"))
+	let tr = tp.Tracer("loopback.test")
+	let sp = tr.StartSpan("loopback-span")
+	sp.SetAttribute(Attribute.Int("attempt", 1))
+	sp.SetStatus(SpanStatus.Ok)
+	sp.End()
+
+	match exporter.FlushTraces(tp) {
+		.Ok(n) => t.Equal(n, 1)
+		.Err(e) => t.Fail("FlushTraces failed: " + e.Format())
+	}
+
+	// 2. FlushMetrics with partialSuccess
+	let mp = MeterProvider.New(Resource.New("loopback-svc"))
+	let meter = mp.Meter("loopback.meter")
+	meter.Counter("http.requests", "Requests", "1").Add(3.0, [Attribute.Str("code", "200")])
+
+	match exporter.FlushMetrics(mp) {
+		.Ok(res) => {
+			t.Equal(res.status, 200)
+			t.Assert(res.isPartialSuccess, "expected partialSuccess")
+			t.Equal(res.rejectedCount, 2)
+			t.Equal(res.errorMessage, "two points dropped")
+		}
+		.Err(e) => t.Fail("FlushMetrics failed: " + e.Format())
+	}
+
+	// 3. 429 retryable error
+	let sp2 = tr.StartSpan("retryable-span")
+	sp2.End()
+	match exporter.FlushTraces(tp) {
+		.Ok(_) => t.Fail("expected 429 error")
+		.Err(e) => {
+			t.Assert(e.kind == OtlpErrorKind.HttpStatus, "expected HttpStatus")
+			t.Equal(e.status, 429)
+			t.Assert(e.IsRetryable(), "429 must be retryable")
+		}
+	}
+
+	// 4. Client-side invalid config
+	let badExp = OtlpHttpExporter.WithEndpoint("ftp://127.0.0.1:4318")
+	let sp3 = tr.StartSpan("bad-scheme")
+	sp3.End()
+	match badExp.FlushTraces(tp) {
+		.Ok(_) => t.Fail("expected InvalidConfig for ftp scheme")
+		.Err(e) => {
+			t.Assert(e.kind == OtlpErrorKind.InvalidConfig, "expected InvalidConfig")
+			t.Assert(!e.IsRetryable(), "InvalidConfig must not be retryable")
+		}
+	}
+
+	srv.Join()
+}
+
+// ============================================================================
+// Optional Live OTel Collector Integration Test (env-guarded, offline-safe)
+// ============================================================================
+
+@Test
+fun TestLiveOtlpCollector(t: ^testing.Test) {
+	let endpoint = match os.LookupEnv("LIN_OTEL_TEST_ENDPOINT") {
+		.Some(v) => v.Trim()
+		.None => return
+	}
+	if endpoint == "" { return }
+
+	let res = Resource.New("lin-otel-live-test").WithServiceVersion("0.1.0").WithAttribute(Attribute.Str("deployment.environment", "ci-docker"))
+	let tp = TracerProvider.New(res)
+	let tracer = tp.TracerWithVersion("otel.live.suite", "0.1.0")
+
+	let root = tracer.StartSpanWithOptions("GET /v1/checkout", SpanOptions.Default().WithKind(SpanKind.Server).WithAttributes([Attribute.Str("http.request.method", "GET"), Attribute.Int("http.response.status_code", 200), Attribute.Bool("lin.pure", true)]))
+	let child = tracer.StartChildSpanWithOptions("db.query", root, SpanOptions.Default().WithKind(SpanKind.Client))
+	child.SetAttribute(Attribute.Str("db.system", "postgresql"))
+	child.AddEvent("query.executed", [Attribute.Int("rows", 42)])
+	child.SetStatus(SpanStatus.Ok)
+	child.End()
+	root.SetStatus(SpanStatus.Ok)
+	root.End()
+
+	let mp = MeterProvider.New(res)
+	let meter = mp.MeterWithVersion("otel.live.meter", "0.1.0")
+	meter.Counter("lin.otel.requests", "Live test requests", "1").Add(12.0, [Attribute.Str("route", "/v1/checkout")])
+	meter.UpDownCounter("lin.otel.inflight", "Live test inflight", "1").Add(3.0, [Attribute.Str("route", "/v1/checkout")])
+	meter.Gauge("lin.otel.temperature", "Live test gauge", "C").Set(36.5, [Attribute.Str("node", "n1")])
+	let h = meter.HistogramWithBounds("lin.otel.latency", "Live test latency", "ms", [10.0, 50.0, 100.0])
+	h.Record(12.5, [Attribute.Str("route", "/v1/checkout")])
+	h.Record(75.0, [Attribute.Str("route", "/v1/checkout")])
+
+	let exporter = OtlpHttpExporter.New(OtlpExporterConfig.New(endpoint).WithTimeoutMs(10000))
+	match exporter.ExportSpans(tp.DrainAll()) {
+		.Ok(r) => {
+			t.Equal(r.status, 200)
+			t.Assert(!r.isPartialSuccess, "live collector should accept all spans cleanly")
+			t.Equal(r.rejectedCount, 0)
+		}
+		.Err(e) => t.Fail("live ExportSpans failed: " + e.Format())
+	}
+
+	match exporter.FlushMetrics(mp) {
+		.Ok(r) => {
+			t.Equal(r.status, 200)
+			t.Assert(!r.isPartialSuccess, "live collector should accept all metrics cleanly")
+			t.Equal(r.rejectedCount, 0)
+		}
+		.Err(e) => t.Fail("live FlushMetrics failed: " + e.Format())
+	}
+}

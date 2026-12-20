@@ -1,0 +1,401 @@
+//! OpenTelemetry typed attributes (`AttrValue`, `Attribute`), `Resource`, and `InstrumentationScope`.
+
+/// Strongly-typed OpenTelemetry attribute value.
+pub enum AttrValue {
+	Str(String)
+	Bool(Bool)
+	Int(I64)
+	Float(F64)
+	StrArray(List[String])
+	IntArray(List[I64])
+}
+
+fun StrListEq(a: List[String], b: List[String]) -> Bool {
+	if a.Len() != b.Len() { return false }
+	var i = 0
+	for i < a.Len() {
+		if a[i] != b[i] { return false }
+		i += 1
+	}
+	true
+}
+
+fun I64ListEq(a: List[I64], b: List[I64]) -> Bool {
+	if a.Len() != b.Len() { return false }
+	var i = 0
+	for i < a.Len() {
+		if a[i] != b[i] { return false }
+		i += 1
+	}
+	true
+}
+
+def AttrValue: Eq {
+	pub fun Eq(self, other: AttrValue) -> Bool {
+		match self {
+			.Str(a) => match other {
+				.Str(b) => a == b
+				_ => false
+			}
+			.Bool(a) => match other {
+				.Bool(b) => a == b
+				_ => false
+			}
+			.Int(a) => match other {
+				.Int(b) => a == b
+				_ => false
+			}
+			.Float(a) => match other {
+				.Float(b) => a == b
+				_ => false
+			}
+			.StrArray(a) => match other {
+				.StrArray(b) => StrListEq(a, b)
+				_ => false
+			}
+			.IntArray(a) => match other {
+				.IntArray(b) => I64ListEq(a, b)
+				_ => false
+			}
+		}
+	}
+}
+
+/// Key-value OpenTelemetry attribute attached to spans, events, links, metrics, resources, or scopes.
+pub struct Attribute {
+	pub key: String
+	pub value: AttrValue
+}
+
+def Attribute {
+	/// Creates a string attribute.
+	pub fun Str(key: String, val: String) -> Attribute {
+		Attribute{ key: key; value: AttrValue.Str(val) }
+	}
+
+	/// Creates a boolean attribute.
+
+	pub fun Bool(key: String, val: Bool) -> Attribute {
+		Attribute{ key: key; value: AttrValue.Bool(val) }
+	}
+
+	/// Creates a 64-bit integer attribute.
+
+	pub fun Int(key: String, val: I64) -> Attribute {
+		Attribute{ key: key; value: AttrValue.Int(val) }
+	}
+
+	/// Creates a 64-bit floating-point attribute.
+
+	pub fun Float(key: String, val: F64) -> Attribute {
+		Attribute{ key: key; value: AttrValue.Float(val) }
+	}
+
+	/// Creates a string-array attribute.
+
+	pub fun StrArray(key: String, vals: List[String]) -> Attribute {
+		let copy: List[String] = []
+		for v in vals {
+			copy.Push(v)
+		}
+		Attribute{ key: key; value: AttrValue.StrArray(copy) }
+	}
+
+	/// Creates an integer-array attribute.
+
+	pub fun IntArray(key: String, vals: List[I64]) -> Attribute {
+		let copy: List[I64] = []
+		for v in vals {
+			copy.Push(v)
+		}
+		Attribute{ key: key; value: AttrValue.IntArray(copy) }
+	}
+}
+
+def Attribute: Eq {
+	pub fun Eq(self, other: Attribute) -> Bool {
+		self.key == other.key && self.value == other.value
+	}
+}
+
+fun CompareAscii(a: String, b: String) -> I64 {
+	let minLen = if a.Len() < b.Len() { a.Len() } else { b.Len() }
+	var i = 0
+	for i < minLen {
+		let ba = a.ByteAt(i)
+		let bb = b.ByteAt(i)
+		if ba < bb { return -1 }
+		if ba > bb { return 1 }
+		i += 1
+	}
+	if a.Len() < b.Len() { return -1 }
+	if a.Len() > b.Len() { return 1 }
+	0
+}
+
+fun CloneAttribute(a: Attribute) -> Attribute {
+	match a.value {
+		.Str(v) => Attribute.Str(a.key, v)
+		.Bool(v) => Attribute.Bool(a.key, v)
+		.Int(v) => Attribute.Int(a.key, v)
+		.Float(v) => Attribute.Float(a.key, v)
+		.StrArray(v) => Attribute.StrArray(a.key, v)
+		.IntArray(v) => Attribute.IntArray(a.key, v)
+	}
+}
+
+fun CloneAttributes(src: List[Attribute]) -> List[Attribute] {
+	let out: List[Attribute] = []
+	var i = 0
+	for i < src.Len() {
+		out.Push(CloneAttribute(src[i]))
+		i += 1
+	}
+	out
+}
+
+fun UpsertAttribute(attrs: List[Attribute], attr: Attribute) {
+	var i = 0
+	for i < attrs.Len() {
+		if attrs[i].key == attr.key {
+			attrs.Set(i, CloneAttribute(attr))
+			return
+		}
+		i += 1
+	}
+	attrs.Push(CloneAttribute(attr))
+}
+
+/// Deduplicates (last-write-wins) and sorts attributes by key ascending for canonical identity keys.
+fun CanonicalizeAttributes(attrs: List[Attribute]) -> List[Attribute] {
+	let dedup: List[Attribute] = []
+	var i = 0
+	for i < attrs.Len() {
+		UpsertAttribute(dedup, attrs[i])
+		i += 1
+	}
+	let n = dedup.Len()
+	var k = 1
+	for k < n {
+		let cur = dedup[k]
+		var j = k - 1
+		for j >= 0 && CompareAscii(dedup[j].key, cur.key) > 0 {
+			dedup.Set(j + 1, dedup[j])
+			j -= 1
+		}
+		dedup.Set(j + 1, cur)
+		k += 1
+	}
+	dedup
+}
+
+fun AppendAttrValueKey(sb: StringBuilder, v: AttrValue) {
+	match v {
+		.Str(s) => {
+			sb.Append("s:")
+			sb.AppendI64(s.Len())
+			sb.AppendByte(b':')
+			sb.Append(s)
+		}
+		.Bool(b) => {
+			sb.Append(if b { "b:1" } else { "b:0" })
+		}
+		.Int(n) => {
+			sb.Append("i:")
+			sb.AppendI64(n)
+		}
+		.Float(f) => {
+			sb.Append("f:")
+			sb.AppendF64(f)
+		}
+		.StrArray(xs) => {
+			sb.Append("sa:")
+			sb.AppendI64(xs.Len())
+			sb.AppendByte(b'[')
+			var i = 0
+			for i < xs.Len() {
+				sb.AppendI64(xs[i].Len())
+				sb.AppendByte(b':')
+				sb.Append(xs[i])
+				sb.AppendByte(b',')
+				i += 1
+			}
+			sb.AppendByte(b']')
+		}
+		.IntArray(xs) => {
+			sb.Append("ia:")
+			sb.AppendI64(xs.Len())
+			sb.AppendByte(b'[')
+			var i = 0
+			for i < xs.Len() {
+				sb.AppendI64(xs[i])
+				sb.AppendByte(b',')
+				i += 1
+			}
+			sb.AppendByte(b']')
+		}
+	}
+}
+
+fun EncodeCanonicalAttrKey(canonical: List[Attribute]) -> String {
+	if canonical.Len() == 0 { return "" }
+	let sb = StringBuilder.New()
+	var i = 0
+	for i < canonical.Len() {
+		let a = canonical[i]
+		sb.AppendI64(a.key.Len())
+		sb.AppendByte(b':')
+		sb.Append(a.key)
+		sb.AppendByte(b'=')
+		AppendAttrValueKey(sb, a.value)
+		sb.AppendByte(b';')
+		i += 1
+	}
+	sb.Build()
+}
+
+// ============================================================================
+// Resource
+// ============================================================================
+
+/// Immutable set of attributes describing the entity producing telemetry (e.g. `service.name`).
+pub struct Resource {
+	pub attributes: List[Attribute]
+}
+
+def Resource {
+	/// Returns an empty `Resource` with no attributes.
+	pub fun Empty() -> Resource {
+		let empty: List[Attribute] = []
+		Resource{ attributes: empty }
+	}
+
+	/// Creates a `Resource` with `service.name` set to `serviceName`.
+
+	pub fun New(serviceName: String) -> Resource {
+		let attrs: List[Attribute] = [Attribute.Str("service.name", serviceName)]
+		Resource{ attributes: attrs }
+	}
+
+	/// Creates a `Resource` from an arbitrary attribute list (deduplicating keys, last-write-wins).
+
+	pub fun FromAttributes(attrs: List[Attribute]) -> Resource {
+		let out: List[Attribute] = []
+		var i = 0
+		for i < attrs.Len() {
+			UpsertAttribute(out, attrs[i])
+			i += 1
+		}
+		Resource{ attributes: out }
+	}
+
+	/// Returns a new `Resource` with `service.version` set.
+
+	pub fun WithServiceVersion(self, version: String) -> Resource {
+		self.WithAttribute(Attribute.Str("service.version", version))
+	}
+
+	/// Returns a new `Resource` with `attr` added or updated.
+
+	pub fun WithAttribute(self, attr: Attribute) -> Resource {
+		let next = CloneAttributes(self.attributes)
+		UpsertAttribute(next, attr)
+		Resource{ attributes: next }
+	}
+
+	/// Returns a new `Resource` with all `attrs` added or updated.
+
+	pub fun WithAttributes(self, attrs: List[Attribute]) -> Resource {
+		let next = CloneAttributes(self.attributes)
+		var i = 0
+		for i < attrs.Len() {
+			UpsertAttribute(next, attrs[i])
+			i += 1
+		}
+		Resource{ attributes: next }
+	}
+
+	/// Merges `other` onto `self` (`other` attributes take precedence on duplicate keys).
+
+	pub fun Merge(self, other: Resource) -> Resource {
+		self.WithAttributes(other.attributes)
+	}
+
+	/// Looks up an attribute value by key.
+
+	pub fun Get(self, key: String) -> ?AttrValue {
+		var i = 0
+		for i < self.attributes.Len() {
+			if self.attributes[i].key == key { return .Some(self.attributes[i].value) }
+			i += 1
+		}
+		.None
+	}
+
+	/// Returns the `service.name` string attribute, or `""` if absent.
+
+	pub fun ServiceName(self) -> String {
+		match self.Get("service.name") {
+			.Some(.Str(s)) => s
+			_ => ""
+		}
+	}
+
+	/// Returns the `service.version` string attribute, or `""` if absent.
+
+	pub fun ServiceVersion(self) -> String {
+		match self.Get("service.version") {
+			.Some(.Str(s)) => s
+			_ => ""
+		}
+	}
+
+	/// Returns a stable canonical key representing this resource's attribute set.
+
+	fun CanonicalKey(self) -> String {
+		EncodeCanonicalAttrKey(CanonicalizeAttributes(self.attributes))
+	}
+}
+
+// ============================================================================
+// InstrumentationScope
+// ============================================================================
+
+/// Identifies the instrumentation library emitting spans or metrics.
+pub struct InstrumentationScope {
+	pub name: String
+	pub version: String
+	pub attributes: List[Attribute]
+}
+
+def InstrumentationScope {
+	/// Creates an `InstrumentationScope` with the given library name and version.
+	pub fun New(name: String, version: String) -> InstrumentationScope {
+		let empty: List[Attribute] = []
+		InstrumentationScope{ name: name; version: version; attributes: empty }
+	}
+
+	/// Returns a copy of this scope with an additional/updated attribute.
+
+	pub fun WithAttribute(self, attr: Attribute) -> InstrumentationScope {
+		let next = CloneAttributes(self.attributes)
+		UpsertAttribute(next, attr)
+		InstrumentationScope{ name: self.name; version: self.version; attributes: next }
+	}
+
+	/// Returns a stable canonical key representing this instrumentation scope.
+
+	fun CanonicalKey(self) -> String {
+		let sb = StringBuilder.New()
+		sb.AppendI64(self.name.Len())
+		sb.AppendByte(b':')
+		sb.Append(self.name)
+		sb.AppendByte(b'|')
+		sb.AppendI64(self.version.Len())
+		sb.AppendByte(b':')
+		sb.Append(self.version)
+		sb.AppendByte(b'|')
+		sb.Append(EncodeCanonicalAttrKey(CanonicalizeAttributes(self.attributes)))
+		sb.Build()
+	}
+}

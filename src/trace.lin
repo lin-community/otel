@@ -1,0 +1,913 @@
+//! OpenTelemetry Tracing API & SDK: `Span`, `Tracer`, `TracerProvider`, `Sampler`, `MemorySpanExporter`, and batching/flush helpers.
+
+import std.time
+
+/// Returns the current UTC wall-clock timestamp in nanoseconds since the Unix epoch.
+pub fun NowUnixNanos() -> I64 {
+	time.SystemTime.Now().UnixNanos()
+}
+
+// ============================================================================
+// SpanKind & SpanStatus
+// ============================================================================
+
+/// OpenTelemetry `SpanKind` classifying the relationship of a span to its parent and children.
+pub enum SpanKind {
+	Internal
+	Server
+	Client
+	Producer
+	Consumer
+}
+
+def SpanKind {
+	/// Returns the OTLP protobuf enum value (`1`=INTERNAL .. `5`=CONSUMER).
+	pub fun ToOtlpInt(self) -> I64 {
+		match self {
+			.Internal => 1
+			.Server => 2
+			.Client => 3
+			.Producer => 4
+			.Consumer => 5
+		}
+	}
+}
+
+def SpanKind: Eq, ToString {
+	pub fun Eq(self, other: SpanKind) -> Bool {
+		self.ToOtlpInt() == other.ToOtlpInt()
+	}
+
+	pub fun ToString(self) -> String {
+		match self {
+			.Internal => "INTERNAL"
+			.Server => "SERVER"
+			.Client => "CLIENT"
+			.Producer => "PRODUCER"
+			.Consumer => "CONSUMER"
+		}
+	}
+}
+
+/// OpenTelemetry `SpanStatus` (`Unset`, `Ok`, or `Error(message)`).
+pub enum SpanStatus {
+	Unset
+	Ok
+	Error(String)
+}
+
+def SpanStatus {
+	/// Returns the OTLP protobuf `StatusCode` integer (`0`=UNSET, `1`=OK, `2`=ERROR).
+	pub fun Code(self) -> I64 {
+		match self {
+			.Unset => 0
+			.Ok => 1
+			.Error(_) => 2
+		}
+	}
+
+	/// Returns the error description message (non-empty only for `.Error(msg)`).
+
+	pub fun Message(self) -> String {
+		match self {
+			.Error(msg) => msg
+			_ => ""
+		}
+	}
+}
+
+def SpanStatus: Eq {
+	pub fun Eq(self, other: SpanStatus) -> Bool {
+		match self {
+			.Unset => match other {
+				.Unset => true
+				_ => false
+			}
+			.Ok => match other {
+				.Ok => true
+				_ => false
+			}
+			.Error(a) => match other {
+				.Error(b) => a == b
+				_ => false
+			}
+		}
+	}
+}
+
+// ============================================================================
+// SpanEvent, SpanLink, SpanOptions, SpanData
+// ============================================================================
+
+/// Timed annotation attached to a `Span`.
+pub struct SpanEvent {
+	pub name: String
+	pub timeUnixNanos: I64
+	pub attributes: List[Attribute]
+}
+
+def SpanEvent {
+	/// Creates a `SpanEvent` stamped with the given Unix nanosecond timestamp.
+	pub fun New(name: String, timeUnixNanos: I64, attributes: List[Attribute]) -> SpanEvent {
+		SpanEvent{
+			name: name
+			timeUnixNanos: timeUnixNanos
+			attributes: CloneAttributes(attributes)
+		}
+	}
+}
+
+/// Causal reference from one `Span` to another `SpanContext`.
+pub struct SpanLink {
+	pub context: SpanContext
+	pub attributes: List[Attribute]
+}
+
+def SpanLink {
+	/// Creates a `SpanLink` targeting `ctx` with optional attributes.
+	pub fun New(ctx: SpanContext, attributes: List[Attribute]) -> SpanLink {
+		SpanLink{ context: ctx; attributes: CloneAttributes(attributes) }
+	}
+}
+
+/// Configuration passed when starting a `Span`.
+pub struct SpanOptions {
+	pub kind: SpanKind
+	pub attributes: List[Attribute]
+	pub links: List[SpanLink]
+	pub startTimeUnixNanos: I64
+}
+
+def SpanOptions {
+	/// Returns default `SpanOptions` (`SpanKind.Internal`, current wall clock, no attributes/links).
+	pub fun Default() -> SpanOptions {
+		let emptyAttrs: List[Attribute] = []
+		let emptyLinks: List[SpanLink] = []
+		SpanOptions{
+			kind: SpanKind.Internal
+			attributes: emptyAttrs
+			links: emptyLinks
+			startTimeUnixNanos: 0
+		}
+	}
+
+	/// Sets the `SpanKind`.
+
+	pub fun WithKind(self, kind: SpanKind) -> SpanOptions {
+		SpanOptions{
+			kind: kind
+			attributes: self.attributes
+			links: self.links
+			startTimeUnixNanos: self.startTimeUnixNanos
+		}
+	}
+
+	/// Sets initial span attributes.
+
+	pub fun WithAttributes(self, attrs: List[Attribute]) -> SpanOptions {
+		SpanOptions{
+			kind: self.kind
+			attributes: CloneAttributes(attrs)
+			links: self.links
+			startTimeUnixNanos: self.startTimeUnixNanos
+		}
+	}
+
+	/// Sets initial span links.
+
+	pub fun WithLinks(self, links: List[SpanLink]) -> SpanOptions {
+		let copy: List[SpanLink] = []
+		var i = 0
+		for i < links.Len() {
+			copy.Push(SpanLink.New(links[i].context, links[i].attributes))
+			i += 1
+		}
+		SpanOptions{
+			kind: self.kind
+			attributes: self.attributes
+			links: copy
+			startTimeUnixNanos: self.startTimeUnixNanos
+		}
+	}
+
+	/// Overrides the start timestamp (in Unix nanoseconds; `0` uses `NowUnixNanos()`).
+
+	pub fun WithStartTimeUnixNanos(self, ns: I64) -> SpanOptions {
+		SpanOptions{
+			kind: self.kind
+			attributes: self.attributes
+			links: self.links
+			startTimeUnixNanos: ns
+		}
+	}
+}
+
+/// Immutable snapshot of a completed (or inspected) span ready for serialization or export.
+pub struct SpanData {
+	pub context: SpanContext
+	pub parentSpanId: SpanId
+	pub name: String
+	pub kind: SpanKind
+	pub startTimeUnixNanos: I64
+	pub endTimeUnixNanos: I64
+	pub attributes: List[Attribute]
+	pub events: List[SpanEvent]
+	pub links: List[SpanLink]
+	pub status: SpanStatus
+	pub resource: Resource
+	pub scope: InstrumentationScope
+}
+
+// ============================================================================
+// Sampler
+// ============================================================================
+
+/// Sampling policy controlling whether newly started spans are recorded and exported.
+pub enum Sampler {
+	/// Always records and samples every span.
+	AlwaysOn
+	/// Never records or samples any span.
+	AlwaysOff
+	/// Deterministically samples traces at `ratio` in `[0.0, 1.0]` based on `TraceId`.
+	TraceIdRatio(F64)
+}
+
+def Sampler {
+	/// Evaluates whether a span with `traceId` (and optional `parentCtx`) should be sampled.
+	pub fun ShouldSample(self, parentCtx: SpanContext, traceId: TraceId) -> Bool {
+		_ = parentCtx
+		match self {
+			.AlwaysOn => true
+			.AlwaysOff => false
+			.TraceIdRatio(ratio) => {
+				if ratio != ratio || ratio <= 0.0 { return false }
+				if ratio >= 1.0 { return true }
+				let hi53 = (traceId.LowU64() >> 11 as U64) as F64
+				let frac = hi53 / 9007199254740992.0
+				frac < ratio
+			}
+		}
+	}
+}
+
+// ============================================================================
+// MemorySpanExporter (in-memory test/inspection sink)
+// ============================================================================
+
+struct MemorySpanExporterInner {
+	spans: List[SpanData]
+}
+
+struct SpanDataListSlot {
+	val: List[SpanData]
+}
+
+struct TraceI64Slot {
+	val: I64
+}
+
+struct TraceBoolSlot {
+	val: Bool
+}
+
+struct SpanContextSlot {
+	val: SpanContext
+}
+
+struct SpanDataSlot {
+	val: ?SpanData
+}
+
+struct ResourceSlot {
+	val: Resource
+}
+
+struct SamplerSlot {
+	val: Sampler
+}
+
+/// Thread-safe in-memory span exporter for unit tests and local diagnostics.
+pub struct MemorySpanExporter {
+	mu: Mutex[MemorySpanExporterInner]
+}
+
+def MemorySpanExporter {
+	/// Creates a new empty `MemorySpanExporter`.
+	pub fun New() -> MemorySpanExporter {
+		let empty: List[SpanData] = []
+		MemorySpanExporter{
+			mu: Mutex[MemorySpanExporterInner].New(MemorySpanExporterInner{ spans: empty })
+		}
+	}
+
+	/// Appends a batch of completed spans to the in-memory store.
+
+	pub fun Export(self, spans: List[SpanData]) {
+		self.mu.With((st) => {
+			var cur = *st
+			var i = 0
+			for i < spans.Len() {
+				cur.spans.Push(spans[i])
+				i += 1
+			}
+			*st = cur
+		})
+	}
+
+	/// Returns a snapshot copy of all exported spans.
+
+	pub fun Spans(self) -> List[SpanData] {
+		let empty: List[SpanData] = []
+		let out = box SpanDataListSlot{ val: empty }
+		self.mu.With((st) => {
+			let copy: List[SpanData] = []
+			var i = 0
+			for i < st.spans.Len() {
+				copy.Push(st.spans[i])
+				i += 1
+			}
+			out.val = copy
+		})
+		out.val
+	}
+
+	/// Returns the number of spans currently stored.
+
+	pub fun Len(self) -> I64 {
+		let out = box TraceI64Slot{ val: 0 }
+		self.mu.With((st) => {
+			out.val = st.spans.Len()
+		})
+		out.val
+	}
+
+	/// Removes and returns all stored spans.
+
+	pub fun Drain(self) -> List[SpanData] {
+		let empty: List[SpanData] = []
+		let out = box SpanDataListSlot{ val: empty }
+		self.mu.With((st) => {
+			var cur = *st
+			out.val = cur.spans
+			cur.spans = []
+			*st = cur
+		})
+		out.val
+	}
+
+	/// Clears all stored spans.
+
+	pub fun Reset(self) {
+		self.mu.With((st) => {
+			var cur = *st
+			cur.spans = []
+			*st = cur
+		})
+	}
+}
+
+// ============================================================================
+// TracerProvider
+// ============================================================================
+
+struct TracerProviderInner {
+	resource: Resource
+	sampler: Sampler
+	pending: List[SpanData]
+	maxBatchSize: I64
+	maxQueueSize: I64
+	droppedCount: I64
+	memoryExporter: ?MemorySpanExporter
+	shutdown: Bool
+}
+
+/// Configures tracing resources, sampling, span buffering, and batch flushing.
+pub struct TracerProvider {
+	mu: Mutex[TracerProviderInner]
+}
+
+def TracerProvider {
+	/// Creates a `TracerProvider` with `AlwaysOn` sampling, `maxBatchSize=512`, and `maxQueueSize=2048`.
+	pub fun New(resource: Resource) -> TracerProvider {
+		let empty: List[SpanData] = []
+		TracerProvider{
+			mu: Mutex[TracerProviderInner].New(TracerProviderInner{
+			resource: resource
+			sampler: Sampler.AlwaysOn
+			pending: empty
+			maxBatchSize: 512
+			maxQueueSize: 2048
+			droppedCount: 0
+			memoryExporter: .None
+			shutdown: false
+		})
+		}
+	}
+
+	/// Configures the `Sampler` used for newly started spans.
+
+	pub fun WithSampler(self, sampler: Sampler) -> TracerProvider {
+		self.mu.With((st) => {
+			var cur = *st
+			cur.sampler = sampler
+			*st = cur
+		})
+		self
+	}
+
+	/// Attaches a `MemorySpanExporter` that receives every sampled span immediately on `Span.End()`.
+
+	pub fun WithMemoryExporter(self, exporter: MemorySpanExporter) -> TracerProvider {
+		self.mu.With((st) => {
+			var cur = *st
+			cur.memoryExporter = .Some(exporter)
+			*st = cur
+		})
+		self
+	}
+
+	/// Sets the maximum batch size used by `FlushWith` and OTLP batch flushes.
+
+	pub fun WithMaxBatchSize(self, maxBatchSize: I64) -> TracerProvider {
+		let effective = if maxBatchSize < 1 { 1 } else { maxBatchSize }
+		self.mu.With((st) => {
+			var cur = *st
+			cur.maxBatchSize = effective
+			*st = cur
+		})
+		self
+	}
+
+	/// Sets the maximum number of completed spans queued in memory before new spans are dropped.
+
+	pub fun WithMaxQueueSize(self, maxQueueSize: I64) -> TracerProvider {
+		let effective = if maxQueueSize < 1 { 1 } else { maxQueueSize }
+		self.mu.With((st) => {
+			var cur = *st
+			cur.maxQueueSize = effective
+			*st = cur
+		})
+		self
+	}
+
+	/// Returns the `Resource` associated with this provider.
+
+	pub fun Resource(self) -> Resource {
+		let out = box ResourceSlot{ val: Resource.Empty() }
+		self.mu.With((st) => {
+			out.val = st.resource
+		})
+		out.val
+	}
+
+	/// Returns the configured `Sampler`.
+
+	pub fun Sampler(self) -> Sampler {
+		let out = box SamplerSlot{ val: Sampler.AlwaysOn }
+		self.mu.With((st) => {
+			out.val = st.sampler
+		})
+		out.val
+	}
+
+	/// Returns the configured `maxBatchSize`.
+
+	pub fun MaxBatchSize(self) -> I64 {
+		let out = box TraceI64Slot{ val: 512 }
+		self.mu.With((st) => {
+			out.val = st.maxBatchSize
+		})
+		out.val
+	}
+
+	/// Returns the number of completed spans currently queued for export.
+
+	pub fun PendingCount(self) -> I64 {
+		let out = box TraceI64Slot{ val: 0 }
+		self.mu.With((st) => {
+			out.val = st.pending.Len()
+		})
+		out.val
+	}
+
+	/// Returns the number of spans dropped due to queue overflow.
+
+	pub fun DroppedCount(self) -> I64 {
+		let out = box TraceI64Slot{ val: 0 }
+		self.mu.With((st) => {
+			out.val = st.droppedCount
+		})
+		out.val
+	}
+
+	/// Creates a `Tracer` for instrumentation scope `name` (empty version).
+
+	pub fun Tracer(self, name: String) -> Tracer {
+		self.TracerWithVersion(name, "")
+	}
+
+	/// Creates a `Tracer` for instrumentation scope `(name, version)`.
+
+	pub fun TracerWithVersion(self, name: String, version: String) -> Tracer {
+		Tracer{ provider: self; scope: InstrumentationScope.New(name, version) }
+	}
+
+	/// Internal hook invoked when a sampled span ends.
+
+	fun OnSpanEnd(self, data: SpanData) {
+		var sink: ?MemorySpanExporter = .None
+		let memOut = box MemoryExporterOptSlot{ val: .None }
+		self.mu.With((st) => {
+			if st.shutdown { return }
+			match st.memoryExporter {
+				.Some(exp) => {
+					memOut.val = .Some(exp)
+				}
+				.None => {
+					var cur = *st
+					if cur.pending.Len() < cur.maxQueueSize {
+						cur.pending.Push(data)
+					} else {
+						cur.droppedCount += 1
+					}
+					*st = cur
+				}
+			}
+		})
+		sink = memOut.val
+		if let .Some(exp) = sink {
+			exp.Export([data])
+		}
+	}
+
+	/// Drains up to `maxCount` spans from the pending queue in FIFO order.
+
+	pub fun DrainBatch(self, maxCount: I64) -> List[SpanData] {
+		let empty: List[SpanData] = []
+		if maxCount <= 0 { return empty }
+		let out = box SpanDataListSlot{ val: empty }
+		self.mu.With((st) => {
+			var cur = *st
+			let total = cur.pending.Len()
+			if total == 0 { return }
+			let take = if maxCount < total { maxCount } else { total }
+			let batch: List[SpanData] = []
+			var i = 0
+			for i < take {
+				batch.Push(cur.pending[i])
+				i += 1
+			}
+			let rem: List[SpanData] = []
+			for i < total {
+				rem.Push(cur.pending[i])
+				i += 1
+			}
+			cur.pending = rem
+			*st = cur
+			out.val = batch
+		})
+		out.val
+	}
+
+	/// Drains all currently queued spans in FIFO order.
+
+	pub fun DrainAll(self) -> List[SpanData] {
+		let empty: List[SpanData] = []
+		let out = box SpanDataListSlot{ val: empty }
+		self.mu.With((st) => {
+			var cur = *st
+			out.val = cur.pending
+			cur.pending = []
+			*st = cur
+		})
+		out.val
+	}
+
+	/// Flushes all pending spans in batches of `maxBatchSize` using `exportFn`.
+	/// Returns total number of spans exported; stops on the first exporter error.
+
+	pub fun FlushWith(self, exportFn: (List[SpanData]) -> Unit ! String) -> I64 ! String {
+		let batchSize = self.MaxBatchSize()
+		var exported: I64 = 0
+		for {
+			let batch = self.DrainBatch(batchSize)
+			if batch.Len() == 0 { break }
+			_ = try exportFn(batch)
+			exported += batch.Len()
+		}
+		.Ok(exported)
+	}
+
+	/// Marks the provider as shut down; subsequent ended spans will not be queued.
+
+	pub fun Shutdown(self) {
+		self.mu.With((st) => {
+			var cur = *st
+			cur.shutdown = true
+			*st = cur
+		})
+	}
+}
+
+struct MemoryExporterOptSlot {
+	val: ?MemorySpanExporter
+}
+
+// ============================================================================
+// Span
+// ============================================================================
+
+struct SpanInner {
+	context: SpanContext
+	parentSpanId: SpanId
+	name: String
+	kind: SpanKind
+	startTimeUnixNanos: I64
+	endTimeUnixNanos: I64
+	attributes: List[Attribute]
+	events: List[SpanEvent]
+	links: List[SpanLink]
+	status: SpanStatus
+	resource: Resource
+	scope: InstrumentationScope
+	ended: Bool
+}
+
+/// Active or completed OpenTelemetry span. All mutating methods are concurrency-safe and become no-ops after `End()`.
+pub struct Span {
+	mu: Mutex[SpanInner]
+	provider: TracerProvider
+}
+
+fun SnapshotLocked(st: SpanInner) -> SpanData {
+	let eventsCopy: List[SpanEvent] = []
+	var ei = 0
+	for ei < st.events.Len() {
+		let ev = st.events[ei]
+		eventsCopy.Push(SpanEvent.New(ev.name, ev.timeUnixNanos, ev.attributes))
+		ei += 1
+	}
+	let linksCopy: List[SpanLink] = []
+	var li = 0
+	for li < st.links.Len() {
+		let ln = st.links[li]
+		linksCopy.Push(SpanLink.New(ln.context, ln.attributes))
+		li += 1
+	}
+	SpanData{
+		context: st.context
+		parentSpanId: st.parentSpanId
+		name: st.name
+		kind: st.kind
+		startTimeUnixNanos: st.startTimeUnixNanos
+		endTimeUnixNanos: st.endTimeUnixNanos
+		attributes: CloneAttributes(st.attributes)
+		events: eventsCopy
+		links: linksCopy
+		status: st.status
+		resource: st.resource
+		scope: st.scope
+	}
+}
+
+def Span {
+	/// Returns the immutable `SpanContext` identifying this span.
+	pub fun Context(self) -> SpanContext {
+		let out = box SpanContextSlot{ val: SpanContext.Empty() }
+		self.mu.With((st) => {
+			out.val = st.context
+		})
+		out.val
+	}
+
+	/// Returns `true` if this span is sampled and has not yet ended.
+
+	pub fun IsRecording(self) -> Bool {
+		let out = box TraceBoolSlot{ val: false }
+		self.mu.With((st) => {
+			out.val = st.context.IsSampled() && !st.ended
+		})
+		out.val
+	}
+
+	/// Updates the span name (ignored if not recording).
+
+	pub fun SetName(self, name: String) {
+		self.mu.With((st) => {
+			if !st.context.IsSampled() || st.ended { return }
+			var cur = *st
+			cur.name = name
+			*st = cur
+		})
+	}
+
+	/// Sets or updates a single attribute on the span (ignored if not recording).
+
+	pub fun SetAttribute(self, attr: Attribute) {
+		self.mu.With((st) => {
+			if !st.context.IsSampled() || st.ended { return }
+			var cur = *st
+			UpsertAttribute(cur.attributes, attr)
+			*st = cur
+		})
+	}
+
+	/// Sets or updates multiple attributes on the span (ignored if not recording).
+
+	pub fun SetAttributes(self, attrs: List[Attribute]) {
+		self.mu.With((st) => {
+			if !st.context.IsSampled() || st.ended { return }
+			var cur = *st
+			var i = 0
+			for i < attrs.Len() {
+				UpsertAttribute(cur.attributes, attrs[i])
+				i += 1
+			}
+			*st = cur
+		})
+	}
+
+	/// Appends a timed event stamped with the current UTC wall clock (ignored if not recording).
+
+	pub fun AddEvent(self, name: String, attrs: List[Attribute]) {
+		self.AddEventAt(name, NowUnixNanos(), attrs)
+	}
+
+	/// Appends a timed event with an explicit Unix nanosecond timestamp (ignored if not recording).
+
+	pub fun AddEventAt(self, name: String, timeUnixNanos: I64, attrs: List[Attribute]) {
+		self.mu.With((st) => {
+			if !st.context.IsSampled() || st.ended { return }
+			var cur = *st
+			cur.events.Push(SpanEvent.New(name, timeUnixNanos, attrs))
+			*st = cur
+		})
+	}
+
+	/// Records an `"exception"` event with `exception.message` set to `message`.
+
+	pub fun RecordError(self, message: String) {
+		self.AddEvent("exception", [Attribute.Str("exception.message", message)])
+	}
+
+	/// Records an `"exception"` event with both `exception.type` and `exception.message`.
+
+	pub fun RecordErrorTyped(self, errType: String, message: String) {
+		self.AddEvent("exception", [Attribute.Str("exception.type", errType), Attribute.Str("exception.message", message)])
+	}
+
+	/// Sets the span status following OTel precedence rules (`Ok` cannot be overridden; `Unset` is ignored).
+
+	pub fun SetStatus(self, status: SpanStatus) {
+		self.mu.With((st) => {
+			if !st.context.IsSampled() || st.ended { return }
+			match status {
+				.Unset => return
+				_ => {}
+			}
+			match st.status {
+				.Ok => return
+				_ => {}
+			}
+			var cur = *st
+			cur.status = status
+			*st = cur
+		})
+	}
+
+	/// Ends the span at the current UTC wall-clock timestamp and submits it to the `TracerProvider`.
+	/// Calling `End()` more than once is a safe no-op.
+
+	pub fun End(self) {
+		self.EndAt(NowUnixNanos())
+	}
+
+	/// Ends the span at an explicit Unix nanosecond timestamp (clamped to `>= startTimeUnixNanos`).
+
+	pub fun EndAt(self, endTimeUnixNanos: I64) {
+		let snapSlot = box SpanDataSlot{ val: .None }
+		self.mu.With((st) => {
+			if st.ended { return }
+			var cur = *st
+			cur.ended = true
+			cur.endTimeUnixNanos = if endTimeUnixNanos < cur.startTimeUnixNanos { cur.startTimeUnixNanos } else { endTimeUnixNanos }
+			*st = cur
+			if cur.context.IsSampled() {
+				snapSlot.val = .Some(SnapshotLocked(cur))
+			}
+		})
+		if let .Some(data) = snapSlot.val {
+			self.provider.OnSpanEnd(data)
+		}
+	}
+
+	/// Returns a point-in-time `SpanData` snapshot of this span.
+
+	pub fun Snapshot(self) -> SpanData {
+		let snapSlot = box SpanDataSlot{ val: .None }
+		self.mu.With((st) => {
+			snapSlot.val = .Some(SnapshotLocked(*st))
+		})
+		match snapSlot.val {
+			.Some(d) => d
+			.None => panic "otel: span snapshot unexpectedly empty"
+		}
+	}
+}
+
+// ============================================================================
+// Tracer
+// ============================================================================
+
+/// Creates spans associated with a specific `InstrumentationScope` and `TracerProvider`.
+pub struct Tracer {
+	provider: TracerProvider
+	scope: InstrumentationScope
+}
+
+def Tracer {
+	/// Starts a new root span with default options.
+	pub fun StartSpan(self, name: String) -> Span {
+		self.StartSpanFromContextWithOptions(name, SpanContext.Empty(), SpanOptions.Default())
+	}
+
+	/// Starts a new root span with explicit `SpanOptions`.
+
+	pub fun StartSpanWithOptions(self, name: String, opts: SpanOptions) -> Span {
+		self.StartSpanFromContextWithOptions(name, SpanContext.Empty(), opts)
+	}
+
+	/// Starts a child span linked to `parent` with default options.
+
+	pub fun StartChildSpan(self, name: String, parent: Span) -> Span {
+		self.StartSpanFromContextWithOptions(name, parent.Context(), SpanOptions.Default())
+	}
+
+	/// Starts a child span linked to `parent` with explicit `SpanOptions`.
+
+	pub fun StartChildSpanWithOptions(self, name: String, parent: Span, opts: SpanOptions) -> Span {
+		self.StartSpanFromContextWithOptions(name, parent.Context(), opts)
+	}
+
+	/// Starts a span whose parent is `parentCtx` (e.g. extracted from W3C HTTP headers) with default options.
+
+	pub fun StartSpanFromContext(self, name: String, parentCtx: SpanContext) -> Span {
+		self.StartSpanFromContextWithOptions(name, parentCtx, SpanOptions.Default())
+	}
+
+	/// Starts a span whose parent is `parentCtx` with explicit `SpanOptions`.
+
+	pub fun StartSpanFromContextWithOptions(self, name: String, parentCtx: SpanContext, opts: SpanOptions) -> Span {
+		let traceId = if parentCtx.IsValid() { parentCtx.traceId } else { TraceId.Random() }
+		let parentSpanId = if parentCtx.IsValid() { parentCtx.spanId } else { SpanId.Zero() }
+		let spanId = SpanId.Random()
+		let traceState = if parentCtx.IsValid() { parentCtx.traceState } else { TraceState.Empty() }
+
+		let sampler = self.provider.Sampler()
+		let sampled = sampler.ShouldSample(parentCtx, traceId)
+		let flags = if sampled { TraceFlags.Sampled() } else { TraceFlags.None() }
+
+		let ctx = SpanContext{
+			traceId: traceId
+			spanId: spanId
+			traceFlags: flags
+			traceState: traceState
+			isRemote: false
+		}
+		let startNs = if opts.startTimeUnixNanos > 0 { opts.startTimeUnixNanos } else { NowUnixNanos() }
+		let emptyEvents: List[SpanEvent] = []
+		let attrs: List[Attribute] = []
+		if sampled {
+			var i = 0
+			for i < opts.attributes.Len() {
+				UpsertAttribute(attrs, opts.attributes[i])
+				i += 1
+			}
+		}
+		let links: List[SpanLink] = []
+		if sampled {
+			var j = 0
+			for j < opts.links.Len() {
+				links.Push(SpanLink.New(opts.links[j].context, opts.links[j].attributes))
+				j += 1
+			}
+		}
+
+		let inner = SpanInner{
+			context: ctx
+			parentSpanId: parentSpanId
+			name: name
+			kind: opts.kind
+			startTimeUnixNanos: startNs
+			endTimeUnixNanos: 0
+			attributes: attrs
+			events: emptyEvents
+			links: links
+			status: SpanStatus.Unset
+			resource: self.provider.Resource()
+			scope: self.scope
+			ended: false
+		}
+		Span{ mu: Mutex[SpanInner].New(inner); provider: self.provider }
+	}
+}
