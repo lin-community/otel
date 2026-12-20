@@ -131,6 +131,10 @@ pub struct ResourceMetrics {
 // Internal series storage & instruments
 // ============================================================================
 
+/// Default maximum number of distinct attribute series tracked per instrument
+/// (OpenTelemetry default cardinality limit).
+pub const MAX_SERIES_PER_INSTRUMENT: I64 = 2000
+
 struct NumberSeries {
 	attrs: List[Attribute]
 	value: F64
@@ -145,6 +149,7 @@ struct NumberInstrumentInner {
 	startTimeUnixNanos: I64
 	indexByKey: Map[String, I64]
 	series: List[NumberSeries]
+	droppedSeries: I64
 }
 
 struct MetricSlot {
@@ -153,6 +158,14 @@ struct MetricSlot {
 
 struct MetricF64Slot {
 	val: F64
+}
+
+struct MetricI64Slot {
+	val: I64
+}
+
+struct StringListSlot {
+	val: List[String]
 }
 
 fun CollectNumberPointsLocked(st: NumberInstrumentInner, timeUnixNanos: I64) -> List[NumberDataPoint] {
@@ -181,12 +194,74 @@ fun UpdateNumberSeriesLocked(var st: NumberInstrumentInner, attrs: List[Attribut
 		let nextVal = if overwrite { val } else { cur.value + val }
 		list.Set(idx, NumberSeries{ attrs: cur.attrs; value: nextVal })
 	} else {
+		if list.Len() >= MAX_SERIES_PER_INSTRUMENT {
+			st.droppedSeries += 1
+			return
+		}
 		let idx = list.Len()
 		idxMap.Set(key, idx)
 		list.Push(NumberSeries{ attrs: canon; value: val })
 	}
 	st.indexByKey = idxMap
 	st.series = list
+}
+
+fun NewNumberInstrumentInner(name: String, description: String, unit: String, isMonotonic: Bool, isGauge: Bool, startNs: I64) -> Mutex[NumberInstrumentInner] {
+	let idx: Map[String, I64] = [:]
+	let ser: List[NumberSeries] = []
+	Mutex[NumberInstrumentInner].New(NumberInstrumentInner{
+		name: name
+		description: description
+		unit: unit
+		isMonotonic: isMonotonic
+		isGauge: isGauge
+		startTimeUnixNanos: startNs
+		indexByKey: idx
+		series: ser
+		droppedSeries: 0
+	})
+}
+
+fun GetNumberSeriesValue(mu: Mutex[NumberInstrumentInner], attrs: List[Attribute]) -> F64 {
+	let key = EncodeCanonicalAttrKey(CanonicalizeAttributes(attrs))
+	let out = box MetricF64Slot{ val: 0.0 }
+	mu.With((st) => {
+		if let .Some(idx) = st.indexByKey.Get(key) {
+			out.val = st.series[idx].value
+		}
+	})
+	out.val
+}
+
+fun GetNumberDroppedSeries(mu: Mutex[NumberInstrumentInner]) -> I64 {
+	let out = box MetricI64Slot{ val: 0 }
+	mu.With((st) => {
+		out.val = st.droppedSeries
+	})
+	out.val
+}
+
+fun CollectNumberMetric(mu: Mutex[NumberInstrumentInner], timeUnixNanos: I64) -> Metric {
+	let emptyPts: List[NumberDataPoint] = []
+	let out = box MetricSlot{
+		val: Metric{
+		name: ""
+		description: ""
+		unit: ""
+		data: MetricData.Sum(SumData{ isMonotonic: true; dataPoints: emptyPts })
+	}
+	}
+	mu.With((st) => {
+		let pts = CollectNumberPointsLocked(*st, timeUnixNanos)
+		let data = if st.isGauge { MetricData.Gauge(pts) } else { MetricData.Sum(SumData{ isMonotonic: st.isMonotonic; dataPoints: pts }) }
+		out.val = Metric{
+			name: st.name
+			description: st.description
+			unit: st.unit
+			data: data
+		}
+	})
+	out.val
 }
 
 /// Monotonically increasing OpenTelemetry `Counter` instrument (non-negative float64 deltas).
@@ -196,26 +271,15 @@ pub struct Counter {
 
 def Counter {
 	fun New(name: String, description: String, unit: String, startNs: I64) -> Counter {
-		let idx: Map[String, I64] = [:]
-		let ser: List[NumberSeries] = []
 		Counter{
-			mu: Mutex[NumberInstrumentInner].New(NumberInstrumentInner{
-			name: name
-			description: description
-			unit: unit
-			isMonotonic: true
-			isGauge: false
-			startTimeUnixNanos: startNs
-			indexByKey: idx
-			series: ser
-		})
+			mu: NewNumberInstrumentInner(name, description, unit, true, false, startNs)
 		}
 	}
 
 	/// Adds a non-negative `delta` to the series identified by `attrs` (negative or `NaN` values are ignored per OTel spec).
 
 	pub fun Add(self, delta: F64, attrs: List[Attribute]) {
-		if IsMetricNaN(delta) || delta < 0.0 { return }
+		if IsMetricNaN(delta) || IsMetricInf(delta) || delta < 0.0 { return }
 		self.mu.With((st) => {
 			var cur = *st
 			UpdateNumberSeriesLocked(var cur, attrs, delta, false)
@@ -232,36 +296,17 @@ def Counter {
 	/// Returns the current value for `attrs` (`0.0` if never recorded).
 
 	pub fun Get(self, attrs: List[Attribute]) -> F64 {
-		let key = EncodeCanonicalAttrKey(CanonicalizeAttributes(attrs))
-		let out = box MetricF64Slot{ val: 0.0 }
-		self.mu.With((st) => {
-			if let .Some(idx) = st.indexByKey.Get(key) {
-				out.val = st.series[idx].value
-			}
-		})
-		out.val
+		GetNumberSeriesValue(self.mu, attrs)
+	}
+
+	/// Returns the number of series dropped after reaching `MAX_SERIES_PER_INSTRUMENT`.
+
+	pub fun DroppedSeries(self) -> I64 {
+		GetNumberDroppedSeries(self.mu)
 	}
 
 	fun Collect(self, timeUnixNanos: I64) -> Metric {
-		let emptyPts: List[NumberDataPoint] = []
-		let out = box MetricSlot{
-			val: Metric{
-			name: ""
-			description: ""
-			unit: ""
-			data: MetricData.Sum(SumData{ isMonotonic: true; dataPoints: emptyPts })
-		}
-		}
-		self.mu.With((st) => {
-			let pts = CollectNumberPointsLocked(*st, timeUnixNanos)
-			out.val = Metric{
-				name: st.name
-				description: st.description
-				unit: st.unit
-				data: MetricData.Sum(SumData{ isMonotonic: true; dataPoints: pts })
-			}
-		})
-		out.val
+		CollectNumberMetric(self.mu, timeUnixNanos)
 	}
 }
 
@@ -272,26 +317,15 @@ pub struct UpDownCounter {
 
 def UpDownCounter {
 	fun New(name: String, description: String, unit: String, startNs: I64) -> UpDownCounter {
-		let idx: Map[String, I64] = [:]
-		let ser: List[NumberSeries] = []
 		UpDownCounter{
-			mu: Mutex[NumberInstrumentInner].New(NumberInstrumentInner{
-			name: name
-			description: description
-			unit: unit
-			isMonotonic: false
-			isGauge: false
-			startTimeUnixNanos: startNs
-			indexByKey: idx
-			series: ser
-		})
+			mu: NewNumberInstrumentInner(name, description, unit, false, false, startNs)
 		}
 	}
 
 	/// Adds `delta` (positive or negative; `NaN` ignored) to the series identified by `attrs`.
 
 	pub fun Add(self, delta: F64, attrs: List[Attribute]) {
-		if IsMetricNaN(delta) { return }
+		if IsMetricNaN(delta) || IsMetricInf(delta) { return }
 		self.mu.With((st) => {
 			var cur = *st
 			UpdateNumberSeriesLocked(var cur, attrs, delta, false)
@@ -302,36 +336,17 @@ def UpDownCounter {
 	/// Returns the current value for `attrs` (`0.0` if never recorded).
 
 	pub fun Get(self, attrs: List[Attribute]) -> F64 {
-		let key = EncodeCanonicalAttrKey(CanonicalizeAttributes(attrs))
-		let out = box MetricF64Slot{ val: 0.0 }
-		self.mu.With((st) => {
-			if let .Some(idx) = st.indexByKey.Get(key) {
-				out.val = st.series[idx].value
-			}
-		})
-		out.val
+		GetNumberSeriesValue(self.mu, attrs)
+	}
+
+	/// Returns the number of series dropped after reaching `MAX_SERIES_PER_INSTRUMENT`.
+
+	pub fun DroppedSeries(self) -> I64 {
+		GetNumberDroppedSeries(self.mu)
 	}
 
 	fun Collect(self, timeUnixNanos: I64) -> Metric {
-		let emptyPts: List[NumberDataPoint] = []
-		let out = box MetricSlot{
-			val: Metric{
-			name: ""
-			description: ""
-			unit: ""
-			data: MetricData.Sum(SumData{ isMonotonic: false; dataPoints: emptyPts })
-		}
-		}
-		self.mu.With((st) => {
-			let pts = CollectNumberPointsLocked(*st, timeUnixNanos)
-			out.val = Metric{
-				name: st.name
-				description: st.description
-				unit: st.unit
-				data: MetricData.Sum(SumData{ isMonotonic: false; dataPoints: pts })
-			}
-		})
-		out.val
+		CollectNumberMetric(self.mu, timeUnixNanos)
 	}
 }
 
@@ -342,26 +357,15 @@ pub struct Gauge {
 
 def Gauge {
 	fun New(name: String, description: String, unit: String, startNs: I64) -> Gauge {
-		let idx: Map[String, I64] = [:]
-		let ser: List[NumberSeries] = []
 		Gauge{
-			mu: Mutex[NumberInstrumentInner].New(NumberInstrumentInner{
-			name: name
-			description: description
-			unit: unit
-			isMonotonic: false
-			isGauge: true
-			startTimeUnixNanos: startNs
-			indexByKey: idx
-			series: ser
-		})
+			mu: NewNumberInstrumentInner(name, description, unit, false, true, startNs)
 		}
 	}
 
 	/// Records the latest gauge value for `attrs` (`NaN` is ignored).
 
 	pub fun Set(self, value: F64, attrs: List[Attribute]) {
-		if IsMetricNaN(value) { return }
+		if IsMetricNaN(value) || IsMetricInf(value) { return }
 		self.mu.With((st) => {
 			var cur = *st
 			UpdateNumberSeriesLocked(var cur, attrs, value, true)
@@ -372,36 +376,17 @@ def Gauge {
 	/// Returns the latest value for `attrs` (`0.0` if never recorded).
 
 	pub fun Get(self, attrs: List[Attribute]) -> F64 {
-		let key = EncodeCanonicalAttrKey(CanonicalizeAttributes(attrs))
-		let out = box MetricF64Slot{ val: 0.0 }
-		self.mu.With((st) => {
-			if let .Some(idx) = st.indexByKey.Get(key) {
-				out.val = st.series[idx].value
-			}
-		})
-		out.val
+		GetNumberSeriesValue(self.mu, attrs)
+	}
+
+	/// Returns the number of series dropped after reaching `MAX_SERIES_PER_INSTRUMENT`.
+
+	pub fun DroppedSeries(self) -> I64 {
+		GetNumberDroppedSeries(self.mu)
 	}
 
 	fun Collect(self, timeUnixNanos: I64) -> Metric {
-		let emptyPts: List[NumberDataPoint] = []
-		let out = box MetricSlot{
-			val: Metric{
-			name: ""
-			description: ""
-			unit: ""
-			data: MetricData.Gauge(emptyPts)
-		}
-		}
-		self.mu.With((st) => {
-			let pts = CollectNumberPointsLocked(*st, timeUnixNanos)
-			out.val = Metric{
-				name: st.name
-				description: st.description
-				unit: st.unit
-				data: MetricData.Gauge(pts)
-			}
-		})
-		out.val
+		CollectNumberMetric(self.mu, timeUnixNanos)
 	}
 }
 
@@ -426,6 +411,7 @@ struct HistogramInner {
 	bounds: List[F64]
 	indexByKey: Map[String, I64]
 	series: List[HistogramSeries]
+	droppedSeries: I64
 }
 
 fun FindBucketIndex(bounds: List[F64], value: F64) -> I64 {
@@ -456,6 +442,7 @@ def Histogram {
 			bounds: cleanBounds
 			indexByKey: idx
 			series: ser
+			droppedSeries: 0
 		})
 		}
 	}
@@ -463,7 +450,7 @@ def Histogram {
 	/// Records an observation `value` into the series identified by `attrs` (`NaN` is ignored).
 
 	pub fun Record(self, value: F64, attrs: List[Attribute]) {
-		if IsMetricNaN(value) { return }
+		if IsMetricNaN(value) || IsMetricInf(value) { return }
 		let canon = CanonicalizeAttributes(attrs)
 		let key = EncodeCanonicalAttrKey(canon)
 		self.mu.With((st) => {
@@ -484,6 +471,11 @@ def Histogram {
 				entry.bucketCounts.Set(bucketIdx, entry.bucketCounts[bucketIdx] + 1)
 				list.Set(idx, entry)
 			} else {
+				if list.Len() >= MAX_SERIES_PER_INSTRUMENT {
+					cur.droppedSeries += 1
+					*st = cur
+					return
+				}
 				let buckets: List[I64] = []
 				var bi = 0
 				let numBuckets = cur.bounds.Len() + 1
@@ -506,6 +498,16 @@ def Histogram {
 			cur.series = list
 			*st = cur
 		})
+	}
+
+	/// Returns the number of series dropped after reaching `MAX_SERIES_PER_INSTRUMENT`.
+
+	pub fun DroppedSeries(self) -> I64 {
+		let out = box MetricI64Slot{ val: 0 }
+		self.mu.With((st) => {
+			out.val = st.droppedSeries
+		})
+		out.val
 	}
 
 	fun Collect(self, timeUnixNanos: I64) -> Metric {
@@ -564,6 +566,7 @@ struct MeterInner {
 	startTimeUnixNanos: I64
 	instruments: List[RegisteredInstrument]
 	indexByName: Map[String, I64]
+	conflicts: List[String]
 }
 
 struct CounterSlot {
@@ -595,12 +598,14 @@ def Meter {
 	fun New(scope: InstrumentationScope, startNs: I64) -> Meter {
 		let emptyInsts: List[RegisteredInstrument] = []
 		let emptyIdx: Map[String, I64] = [:]
+		let emptyConf: List[String] = []
 		Meter{
 			mu: Mutex[MeterInner].New(MeterInner{
 			scope: scope
 			startTimeUnixNanos: startNs
 			instruments: emptyInsts
 			indexByName: emptyIdx
+			conflicts: emptyConf
 		})
 		}
 	}
@@ -616,7 +621,13 @@ def Meter {
 						out.val = .Some(existing)
 						return
 					}
-					_ => {}
+					_ => {
+						var cur = *st
+						cur.conflicts.Push("otel: metric name '" + name + "' already registered with a different instrument type")
+						*st = cur
+						out.val = .Some(Counter.New(name, description, unit, cur.startTimeUnixNanos))
+						return
+					}
 				}
 			}
 			var cur = *st
@@ -644,7 +655,13 @@ def Meter {
 						out.val = .Some(existing)
 						return
 					}
-					_ => {}
+					_ => {
+						var cur = *st
+						cur.conflicts.Push("otel: metric name '" + name + "' already registered with a different instrument type")
+						*st = cur
+						out.val = .Some(UpDownCounter.New(name, description, unit, cur.startTimeUnixNanos))
+						return
+					}
 				}
 			}
 			var cur = *st
@@ -672,7 +689,13 @@ def Meter {
 						out.val = .Some(existing)
 						return
 					}
-					_ => {}
+					_ => {
+						var cur = *st
+						cur.conflicts.Push("otel: metric name '" + name + "' already registered with a different instrument type")
+						*st = cur
+						out.val = .Some(Gauge.New(name, description, unit, cur.startTimeUnixNanos))
+						return
+					}
 				}
 			}
 			var cur = *st
@@ -706,7 +729,13 @@ def Meter {
 						out.val = .Some(existing)
 						return
 					}
-					_ => {}
+					_ => {
+						var cur = *st
+						cur.conflicts.Push("otel: metric name '" + name + "' already registered with a different instrument type")
+						*st = cur
+						out.val = .Some(Histogram.New(name, description, unit, bounds, cur.startTimeUnixNanos))
+						return
+					}
 				}
 			}
 			var cur = *st
@@ -721,6 +750,33 @@ def Meter {
 			.Some(h) => h
 			.None => panic "otel: meter histogram creation failed"
 		}
+	}
+
+	/// Returns recorded metric-name/type conflict diagnostics (same name registered with different types).
+
+	pub fun Conflicts(self) -> List[String] {
+		let empty: List[String] = []
+		let out = box StringListSlot{ val: empty }
+		self.mu.With((st) => {
+			let copy: List[String] = []
+			var i = 0
+			for i < st.conflicts.Len() {
+				copy.Push(st.conflicts[i])
+				i += 1
+			}
+			out.val = copy
+		})
+		out.val
+	}
+
+	/// Returns the number of recorded metric-name/type conflicts.
+
+	pub fun ConflictCount(self) -> I64 {
+		let out = box MetricI64Slot{ val: 0 }
+		self.mu.With((st) => {
+			out.val = st.conflicts.Len()
+		})
+		out.val
 	}
 
 	fun Collect(self, timeUnixNanos: I64) -> ScopeMetrics {

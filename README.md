@@ -134,6 +134,16 @@ To also execute the live OpenTelemetry Collector integration test against a loca
 LIN_OTEL_TEST_ENDPOINT=http://127.0.0.1:14318 lin test --no-cache
 ```
 
+## Behavior Notes
+
+- **Sampling**: `Sampler.ShouldSample` is parent-based when a valid remote/local parent `SpanContext` is supplied; otherwise the configured `AlwaysOn` / `AlwaysOff` / `TraceIdRatio` policy applies.
+- **Shutdown & flushing**: `TracerProvider.Shutdown()` drops pending spans (counted in `DroppedCount()`), rejects subsequent spans, and makes `FlushWith`/`FlushTraces` no-ops returning `0`. Failed export batches are requeued into the provider instead of being lost.
+- **HTTP headers**: Header names/values containing CR/LF are rejected with `InvalidConfig` (header injection guard).
+- **HTTPS via curl**: Headers and body are passed to `curl` through a temporary `-K` config file (not argv) so credentials and payloads do not appear in the process table. Timeouts use fractional seconds and default to 10s when `timeoutMs <= 0`.
+- **Environment variables**: `OtlpExporterConfig.FromEnv()` supports `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_EXPORTER_OTLP_HEADERS` (values URL-decoded), and `OTEL_EXPORTER_OTLP_TIMEOUT` (ms).
+- **Metric conflicts & cardinality**: Registering the same metric name with a different instrument type is recorded in `Meter.Conflicts()` / `ConflictCount()` and does not overwrite the existing instrument. Series per instrument are capped at `MAX_SERIES_PER_INSTRUMENT` (2000), with overflow counted by `DroppedSeries()`.
+- **Randomness**: If the OS CSPRNG is unavailable, ID generation falls back to `std.rand.Rng` and increments `RandomFallbackCount()` for observability.
+
 ## License
 
 Apache-2.0

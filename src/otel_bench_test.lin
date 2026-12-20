@@ -1,0 +1,54 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+@Bench
+fun BenchTraceparentParseAndFormat(b: ^testing.Bench) {
+	let header = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+	b.Iter(() => {
+		match ParseTraceparent(header) {
+			.Ok(ctx) => {
+				let out = FormatTraceparent(ctx)
+				b.Keep(out.Len())
+			}
+			.Err(_) => b.Keep(0)
+		}
+	})
+}
+
+@Bench
+fun BenchEncodeTracesJsonSmallBatch(b: ^testing.Bench) {
+	let tid = match TraceId.FromHex("4bf92f3577b34da6a3ce929d0e0e4736") {
+		.Ok(v) => v
+		.Err(_) => TraceId.Zero()
+	}
+	let sid = match SpanId.FromHex("00f067aa0ba902b7") {
+		.Ok(v) => v
+		.Err(_) => SpanId.Zero()
+	}
+	let res = Resource.New("bench-svc")
+	let scope = InstrumentationScope.New("bench.scope", "0.1.0")
+	let spans: List[SpanData] = []
+	var i: I64 = 0
+	for i < 32 {
+		spans.Push(SpanData{
+			context: SpanContext.New(tid, sid, TraceFlags.Sampled(), TraceState.Empty(), false)
+			parentSpanId: SpanId.Zero()
+			name: "GET /items/" + I64ToString(i)
+			kind: SpanKind.Server
+			startTimeUnixNanos: 1710000000000000000
+			endTimeUnixNanos: 1710000000050000000
+			attributes: [Attribute.Str("http.method", "GET"), Attribute.Int("http.status_code", 200), Attribute.Bool("cache.hit", false)]
+			events: []
+			links: []
+			status: SpanStatus.Ok
+			resource: res
+			scope: scope
+		})
+		i += 1
+	}
+	b.Iter(() => {
+		let json = EncodeTracesJson(spans)
+		b.Keep(json.Len())
+	})
+}

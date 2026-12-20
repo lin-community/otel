@@ -168,3 +168,237 @@ fun TestLiveOtlpCollector(t: ^testing.Test) {
 		.Err(e) => t.Fail("live FlushMetrics failed: " + e.Format())
 	}
 }
+
+fun RawReadRequest(stream: net.TcpStream) -> String {
+	let buf = box ""
+	var got = false
+	for !got {
+		match stream.Recv(4096) {
+			.Ok(chunk) => {
+				if chunk.Len() == 0 { break }
+				*buf = *buf + chunk
+				if buf.IndexOf("\r\n\r\n") >= 0 {
+					got = true
+				}
+			}
+			.Err(_) => break
+		}
+	}
+	*buf
+}
+
+@Test
+fun TestP0HttpTruncatedInvalidContentLengthChunkedAndInvalidJson(t: ^testing.Test) {
+	let cases: List[String] = ["truncated_cl", "bad_cl", "truncated_chunked", "invalid_json"]
+	var ci: I64 = 0
+	for ci < cases.Len() {
+		let mode = cases[ci]
+		let listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+			.Ok(l) => l
+			.Err(e) => {
+				t.Fail("listener failed: " + e)
+				return
+			}
+		}
+		let port = listener.Port()
+		let doneCh = Channel[String].New(1)
+		_ = spawn {
+			var srv = match listener.Accept() {
+				.Ok(s) => s
+				.Err(e) => {
+					_ = doneCh <- "accept failed: " + e
+					return
+				}
+			}
+			_ = RawReadRequest(srv)
+			let resp = if mode == "truncated_cl" {
+				"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\nshort"
+			} else if mode == "bad_cl" {
+				"HTTP/1.1 200 OK\r\nContent-Length: abc\r\nConnection: close\r\n\r\n"
+			} else if mode == "truncated_chunked" {
+				"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nab"
+			} else {
+				"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nnot-json"
+			}
+			_ = srv.Send(resp)
+			srv.Close()
+			var l = listener
+			l.Close()
+			_ = doneCh <- "ok"
+		}
+
+		let cfg = OtlpExporterConfig.New("http://127.0.0.1:" + I64ToString(port)).WithTimeoutMs(3000)
+		let exporter = OtlpHttpExporter.New(cfg)
+		let tp = TracerProvider.New(Resource.New("http-errors"))
+		let tr = tp.Tracer("http.test")
+		let sp = tr.StartSpan("op")
+		sp.End()
+		match exporter.FlushTraces(tp) {
+			.Ok(_) => t.Fail("expected error for mode " + mode)
+			.Err(e) => {
+				if mode == "truncated_cl" || mode == "truncated_chunked" {
+					t.Assert(e.kind == OtlpErrorKind.Transport, "expected Transport for " + mode + ", got " + e.kind.ToString() + ": " + e.message)
+				} else {
+					t.Assert(e.kind == OtlpErrorKind.Parse, "expected Parse for " + mode + ", got " + e.kind.ToString() + ": " + e.message)
+				}
+				// Failed batch must be requeued (OT-6).
+				t.Equal(tp.PendingCount(), 1)
+			}
+		}
+		_ = <-doneCh ?? ""
+		ci += 1
+	}
+}
+
+@Test
+fun TestP0HeaderInjectionRejectedAndCurlConfigAndTimeoutFormatting(t: ^testing.Test) {
+	// OT-4: CR/LF in header names or values rejected.
+	t.Assert(OtlpHasCrlf("a\r\nb"), "CRLF detected")
+	t.Assert(!OtlpHasCrlf("a b"), "no CRLF")
+	if let .Ok(_) = OtlpValidateHeader("X-Test", "line1\r\nInjected: yes") {
+		t.Fail("expected CR/LF header value to be rejected")
+	}
+	if let .Ok(_) = OtlpValidateHeader("X-Bad\r\n", "v") {
+		t.Fail("expected CR/LF header name to be rejected")
+	}
+	if let .Err(e) = OtlpValidateHeader("", "v") {
+		t.Assert(e.Contains("empty"), "empty header name error: " + e)
+	}
+
+	// End-to-end: exporter with CR/LF header returns InvalidConfig before sending.
+	let badCfg = OtlpExporterConfig.New("http://127.0.0.1:4318").WithHeader("X-Bad", "v\r\nX-Injected: 1")
+	let badExp = OtlpHttpExporter.New(badCfg)
+	let tp = TracerProvider.New(Resource.New("inject"))
+	let tr = tp.Tracer("inject.test")
+	let sp = tr.StartSpan("op")
+	sp.End()
+	match badExp.FlushTraces(tp) {
+		.Ok(_) => t.Fail("expected InvalidConfig for CR/LF header")
+		.Err(e) => {
+			t.Assert(e.kind == OtlpErrorKind.InvalidConfig, "expected InvalidConfig, got " + e.kind.ToString())
+			t.Assert(e.message.Contains("CR/LF"), "expected CR/LF message: " + e.message)
+		}
+	}
+	t.Equal(tp.PendingCount(), 1)
+
+	// OT-5: fractional seconds timeout formatting + default cap when <= 0.
+	t.Equal(FormatCurlMaxTimeMs(500), "0.500")
+	t.Equal(FormatCurlMaxTimeMs(1000), "1")
+	t.Equal(FormatCurlMaxTimeMs(1500), "1.500")
+	t.Equal(FormatCurlMaxTimeMs(25), "0.025")
+	t.Equal(FormatCurlMaxTimeMs(0), "10")
+	t.Equal(FormatCurlMaxTimeMs(-5), "10")
+
+	// OT-4: curl config escapes quotes/backslashes/newlines and does not put headers/body in argv.
+	let hdrs: Map[String, String] = [:]
+	hdrs.Set("Authorization", "Bearer secret-token")
+	let req = OtlpHttpRequest{
+		url: "https://example.invalid/v1/traces"
+		headers: hdrs
+		body: "{\"a\":\"b\\\"c\"}"
+		timeoutMs: 250
+	}
+	let cfgText = BuildCurlConfig(req)
+	t.Assert(cfgText.Contains("header = \"Authorization: Bearer secret-token\""), "curl config includes header")
+	t.Assert(cfgText.Contains("data-raw = \"{\\\"a\\\":\\\"b\\\\\\\"c\\\"}\""), "curl config escapes body quotes")
+	t.Equal(EscapeCurlConfigValue("a\nb\tc\\d\"e"), "a\\nb\\tc\\\\d\\\"e")
+}
+
+@Test
+fun TestP0EndpointJoinAndFromEnv(t: ^testing.Test) {
+	// OT-OPT-6: endpoint already containing a signal path must not double-append.
+	t.Equal(JoinEndpointPath("http://host:4318", "/v1/traces"), "http://host:4318/v1/traces")
+	t.Equal(JoinEndpointPath("http://host:4318/", "/v1/traces"), "http://host:4318/v1/traces")
+	t.Equal(JoinEndpointPath("http://host:4318/v1/traces", "/v1/traces"), "http://host:4318/v1/traces")
+	t.Equal(JoinEndpointPath("http://host:4318/v1/traces", "/v1/metrics"), "http://host:4318/v1/metrics")
+	t.Equal(JoinEndpointPath("http://host:4318/v1/metrics", "/v1/traces"), "http://host:4318/v1/traces")
+
+	// OT-OPT-6: FromEnv parses timeout and URL-decodes header values.
+	let oldEp = os.LookupEnv("OTEL_EXPORTER_OTLP_ENDPOINT")
+	let oldHdrs = os.LookupEnv("OTEL_EXPORTER_OTLP_HEADERS")
+	let oldTimeout = os.LookupEnv("OTEL_EXPORTER_OTLP_TIMEOUT")
+	_ = os.SetEnv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:9999")
+	_ = os.SetEnv("OTEL_EXPORTER_OTLP_HEADERS", "X-Test=hello%20world,Authorization=Bearer%20abc")
+	_ = os.SetEnv("OTEL_EXPORTER_OTLP_TIMEOUT", "2500")
+	let cfg = OtlpExporterConfig.FromEnv()
+	t.Equal(cfg.endpoint, "http://127.0.0.1:9999")
+	t.Equal(cfg.timeoutMs, 2500)
+	t.Equal(cfg.headers.GetOr("X-Test", ""), "hello world")
+	t.Equal(cfg.headers.GetOr("Authorization", ""), "Bearer abc")
+	match oldEp {
+		.Some(v) => {
+			_ = os.SetEnv("OTEL_EXPORTER_OTLP_ENDPOINT", v)
+		}
+		.None => {
+			os.UnsetEnv("OTEL_EXPORTER_OTLP_ENDPOINT")
+		}
+	}
+	match oldHdrs {
+		.Some(v) => {
+			_ = os.SetEnv("OTEL_EXPORTER_OTLP_HEADERS", v)
+		}
+		.None => {
+			os.UnsetEnv("OTEL_EXPORTER_OTLP_HEADERS")
+		}
+	}
+	match oldTimeout {
+		.Some(v) => {
+			_ = os.SetEnv("OTEL_EXPORTER_OTLP_TIMEOUT", v)
+		}
+		.None => {
+			os.UnsetEnv("OTEL_EXPORTER_OTLP_TIMEOUT")
+		}
+	}
+}
+
+@Test
+fun TestOpt7ChunkedAndNoContentLengthAndStatusClassification(t: ^testing.Test) {
+	// Valid chunked response and valid no-Content-Length response both parse as 200.
+	let modes: List[String] = ["chunked_ok", "no_cl_ok"]
+	var mi: I64 = 0
+	for mi < modes.Len() {
+		let mode = modes[mi]
+		let listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+			.Ok(l) => l
+			.Err(e) => {
+				t.Fail("listener failed: " + e)
+				return
+			}
+		}
+		let port = listener.Port()
+		let doneCh = Channel[String].New(1)
+		_ = spawn {
+			var srv = match listener.Accept() {
+				.Ok(s) => s
+				.Err(e) => {
+					_ = doneCh <- "accept failed: " + e
+					return
+				}
+			}
+			_ = RawReadRequest(srv)
+			let resp = if mode == "chunked_ok" { "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n2\r\n{}\r\n0\r\n\r\n" } else { "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{}" }
+			_ = srv.Send(resp)
+			srv.Close()
+			var l = listener
+			l.Close()
+			_ = doneCh <- "ok"
+		}
+		let exporter = OtlpHttpExporter.New(OtlpExporterConfig.New("http://127.0.0.1:" + I64ToString(port)).WithTimeoutMs(3000))
+		let tp = TracerProvider.New(Resource.New("chunked"))
+		let tr = tp.Tracer("chunked.test")
+		let sp = tr.StartSpan("op")
+		sp.End()
+		match exporter.FlushTraces(tp) {
+			.Ok(n) => t.Equal(n, 1)
+			.Err(e) => t.Fail("expected success for " + mode + ": " + e.Format())
+		}
+		_ = <-doneCh ?? ""
+		mi += 1
+	}
+
+	// HTTP status retry classification.
+	t.Assert(OtlpError.HttpStatus(503, "unavailable").IsRetryable(), "503 retryable")
+	t.Assert(OtlpError.HttpStatus(500, "internal").IsRetryable() == false, "500 not retryable")
+	t.Assert(OtlpError.HttpStatus(429, "rate limited").IsRetryable(), "429 retryable")
+	t.Assert(OtlpError.Parse("bad").IsRetryable() == false, "Parse not retryable")
+}

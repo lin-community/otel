@@ -90,20 +90,43 @@ fun AppendU64BEBytes(out: List[U8], v: U64) {
 	}
 }
 
-fun SecureRandomBytes(count: I64) -> List[U8] {
-	match rand.RandomBytes(count) {
-		.Ok(bs) => bs
-		.Err(_) => {
-			var rng = rand.Rng.New()
-			let out: List[U8] = []
-			var i = 0
-			for i < count {
-				out.Push((rng.NextU64() & 0xFF as U64) as U8)
-				i += 1
-			}
-			out
+/// Draws `count` bytes from `provider`, falling back to a non-cryptographic RNG if it fails.
+/// Fallback usage is observable via `RandomFallbackCount()`.
+fun SecureRandomBytesWith(count: I64, provider: () -> List[U8] ! String) -> List[U8] {
+	match provider() {
+		.Ok(bs) => {
+			if bs.Len() == count { return bs }
 		}
+		.Err(_) => {}
 	}
+	gRandomFallbackCount.Set(gRandomFallbackCount.Get() + 1)
+	var rng = rand.Rng.New()
+	let out: List[U8] = []
+	var i = 0
+	for i < count {
+		out.Push((rng.NextU64() & 0xFF as U64) as U8)
+		i += 1
+	}
+	out
+}
+
+/// Returns the number of times `SecureRandomBytes` fell back to a non-CSPRNG generator.
+pub fun RandomFallbackCount() -> I64 {
+	gRandomFallbackCount.Get()
+}
+
+/// Resets the fallback counter returned by `RandomFallbackCount()`.
+pub fun ResetRandomFallbackCount() {
+	gRandomFallbackCount.Set(0)
+}
+
+fun SecureRandomBytes(count: I64) -> List[U8] {
+	SecureRandomBytesWith(count, () => {
+		match rand.RandomBytes(count) {
+			.Ok(bs) => .Ok(bs)
+			.Err(e) => .Err(e.ToString())
+		}
+	})
 }
 
 fun AsciiEqIgnoreCase(a: String, b: String) -> Bool {
@@ -805,3 +828,5 @@ pub fun ExtractHeaders(headers: Map[String, String]) -> SpanContext {
 	}
 	ctx
 }
+
+let gRandomFallbackCount: Mutex[I64] = Mutex.New(0)

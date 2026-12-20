@@ -644,6 +644,28 @@ def MiniJsonParser {
 		}
 	}
 
+	fun ParseHex4(var self) -> I64 ! String {
+		if self.pos + 4 > self.src.Len() { return .Err("truncated \\u escape") }
+		var acc: I64 = 0
+		var i = 0
+		for i < 4 {
+			let b = self.src.ByteAt(self.pos)
+			self.pos += 1
+			var d: I64 = -1
+			if b >= b'0' && b <= b'9' {
+				d = (b - b'0') as I64
+			} else if b >= b'a' && b <= b'f' {
+				d = 10 + (b - b'a') as I64
+			} else if b >= b'A' && b <= b'F' {
+				d = 10 + (b - b'A') as I64
+			}
+			if d < 0 { return .Err("invalid hex digit in \\u escape") }
+			acc = acc * 16 + d
+			i += 1
+		}
+		.Ok(acc)
+	}
+
 	fun ParseStr(var self) -> String ! String {
 		if self.Peek() != .Some(b'"') { return .Err("expected '\"'") }
 		self.pos += 1
@@ -671,8 +693,28 @@ def MiniJsonParser {
 					sb.AppendByte(b'\r')
 				} else if e == b't' {
 					sb.AppendByte(b'\t')
+				} else if e == b'b' {
+					sb.AppendByte(0x08 as U8)
+				} else if e == b'f' {
+					sb.AppendByte(0x0C as U8)
+				} else if e == b'u' {
+					var cp = try self.ParseHex4()
+					if cp >= 0xD800 && cp <= 0xDBFF {
+						if self.pos + 2 > self.src.Len() || self.src.ByteAt(self.pos) != b'\\' || self.src.ByteAt(self.pos + 1) != b'u' {
+							return .Err("missing low surrogate in \\u escape")
+						}
+						self.pos += 2
+						let lo = try self.ParseHex4()
+						if lo < 0xDC00 || lo > 0xDFFF {
+							return .Err("invalid low surrogate in \\u escape")
+						}
+						cp = 0x10000 + (cp - 0xD800) * 0x400 + (lo - 0xDC00)
+					} else if cp >= 0xDC00 && cp <= 0xDFFF {
+						return .Err("unexpected low surrogate in \\u escape")
+					}
+					AppendUtf8Codepoint(sb, cp)
 				} else {
-					sb.AppendByte(e)
+					return .Err("invalid escape sequence")
 				}
 			} else {
 				sb.AppendByte(b)
@@ -746,19 +788,36 @@ def MiniJsonParser {
 	}
 }
 
-fun ParseOtlpPartialSuccess(body: String, countField: String) -> OtlpPartialInfo {
+fun AppendUtf8Codepoint(sb: StringBuilder, cp: I64) {
+	if cp < 0x80 {
+		sb.AppendByte(cp as U8)
+	} else if cp < 0x800 {
+		sb.AppendByte((0xC0 | cp >> 6) as U8)
+		sb.AppendByte((0x80 | cp & 0x3F) as U8)
+	} else if cp < 0x10000 {
+		sb.AppendByte((0xE0 | cp >> 12) as U8)
+		sb.AppendByte((0x80 | cp >> 6 & 0x3F) as U8)
+		sb.AppendByte((0x80 | cp & 0x3F) as U8)
+	} else {
+		sb.AppendByte((0xF0 | cp >> 18) as U8)
+		sb.AppendByte((0x80 | cp >> 12 & 0x3F) as U8)
+		sb.AppendByte((0x80 | cp >> 6 & 0x3F) as U8)
+		sb.AppendByte((0x80 | cp & 0x3F) as U8)
+	}
+}
+
+fun ParseOtlpPartialSuccess(body: String, countField: String) -> OtlpPartialInfo ! String {
 	let trimmed = TrimHttpOws(body)
 	if trimmed.Len() == 0 {
-		return OtlpPartialInfo{ hasPartial: false; rejectedCount: 0; errorMessage: "" }
+		return .Ok(OtlpPartialInfo{ hasPartial: false; rejectedCount: 0; errorMessage: "" })
 	}
 	var p = MiniJsonParser{ src: body; pos: 0; depth: 0 }
-	let root = match p.ParseVal() {
-		.Ok(v) => *v
-		.Err(_) => return OtlpPartialInfo{ hasPartial: false; rejectedCount: 0; errorMessage: "" }
-	}
-	let ps = match root.Get("partialSuccess") {
+	let root = try p.ParseVal()
+	p.SkipWs()
+	if p.pos != body.Len() { return .Err("trailing data after JSON value") }
+	let ps = match (*root).Get("partialSuccess") {
 		.Some(v) => *v
-		.None => return OtlpPartialInfo{ hasPartial: false; rejectedCount: 0; errorMessage: "" }
+		.None => return .Ok(OtlpPartialInfo{ hasPartial: false; rejectedCount: 0; errorMessage: "" })
 	}
 	var rejected: I64 = 0
 	if let .Some(rv) = ps.Get(countField) {
@@ -773,5 +832,5 @@ fun ParseOtlpPartialSuccess(body: String, countField: String) -> OtlpPartialInfo
 		}
 	}
 	let hasPartial = rejected > 0 || msg.Len() > 0
-	OtlpPartialInfo{ hasPartial: hasPartial; rejectedCount: rejected; errorMessage: msg }
+	.Ok(OtlpPartialInfo{ hasPartial: hasPartial; rejectedCount: rejected; errorMessage: msg })
 }

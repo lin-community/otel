@@ -549,3 +549,288 @@ fun TestOtlpJsonGoldenSchema(t: ^testing.Test) {
 	t.Assert(metricsJson.Contains("\"bucketCounts\":[\"0\",\"1\",\"0\"]"), "histogram bucketCounts as string array")
 	t.Assert(metricsJson.Contains("\"explicitBounds\":[10,50]") || metricsJson.Contains("\"explicitBounds\":[10.0,50.0]"), "histogram explicitBounds")
 }
+
+@Test
+fun TestP0ParentBasedSamplingAndShutdownFlushSemantics(t: ^testing.Test) {
+	let tid = match TraceId.FromHex("4bf92f3577b34da6a3ce929d0e0e4736") {
+		.Ok(v) => v
+		.Err(_) => TraceId.Zero()
+	}
+	let sid = match SpanId.FromHex("00f067aa0ba902b7") {
+		.Ok(v) => v
+		.Err(_) => SpanId.Zero()
+	}
+	let unsampledParent = SpanContext.New(tid, sid, TraceFlags.None(), TraceState.Empty(), true)
+	let sampledParent = SpanContext.New(tid, sid, TraceFlags.Sampled(), TraceState.Empty(), true)
+
+	// OT-1: valid parent sampled bit is inherited regardless of sampler.
+	t.Assert(!Sampler.AlwaysOn.ShouldSample(unsampledParent, tid), "AlwaysOn must inherit unsampled parent")
+	t.Assert(Sampler.AlwaysOff.ShouldSample(sampledParent, tid), "AlwaysOff must inherit sampled parent")
+	t.Assert(!Sampler.TraceIdRatio(1.0).ShouldSample(unsampledParent, tid), "ratio 1.0 inherits unsampled parent")
+
+	let tp = TracerProvider.New(Resource.New("parent-based"))
+	let tr = tp.Tracer("parent.test")
+	let child = tr.StartSpanFromContext("child-of-unsampled", unsampledParent)
+	t.Assert(!child.Context().IsSampled(), "child of unsampled remote parent must not be sampled")
+	t.Assert(!child.IsRecording(), "child of unsampled remote parent must not record")
+	child.End()
+	let sampledChild = tr.StartSpanFromContext("child-of-sampled", sampledParent)
+	t.Assert(sampledChild.Context().IsSampled(), "child of sampled remote parent must be sampled")
+	sampledChild.End()
+	t.Equal(tp.PendingCount(), 1)
+
+	// OT-6: failed FlushWith requeues batch instead of dropping it.
+	let tp2 = TracerProvider.New(Resource.New("requeue")).WithMaxBatchSize(2).WithMaxQueueSize(4)
+	let tr2 = tp2.Tracer("requeue.test")
+	let s1 = tr2.StartSpan("s1")
+	s1.End()
+	let s2 = tr2.StartSpan("s2")
+	s2.End()
+	match tp2.FlushWith((batch: List[SpanData]) => {
+		_ = batch
+		.Err("export failed")
+	}) {
+		.Ok(_) => t.Fail("expected FlushWith error")
+		.Err(e) => t.Equal(e, "export failed")
+	}
+	t.Equal(tp2.PendingCount(), 2)
+	t.Equal(tp2.DroppedCount(), 0)
+	let exportedCount = box (0 as I64)
+	match tp2.FlushWith((batch: List[SpanData]) => {
+		*exportedCount = *exportedCount + batch.Len()
+		.Ok(.())
+	}) {
+		.Ok(n) => t.Equal(n, 2)
+		.Err(e) => t.Fail("FlushWith retry failed: " + e)
+	}
+	t.Equal(*exportedCount, 2)
+	t.Equal(tp2.PendingCount(), 0)
+
+	// OT-6: Shutdown counts pending spans as dropped and disables further flushes/exports.
+	let tp3 = TracerProvider.New(Resource.New("shutdown"))
+	let tr3 = tp3.Tracer("shutdown.test")
+	let s3 = tr3.StartSpan("pending-before-shutdown")
+	s3.End()
+	t.Equal(tp3.PendingCount(), 1)
+	tp3.Shutdown()
+	t.Assert(tp3.IsShutdown(), "provider should report shutdown")
+	t.Equal(tp3.PendingCount(), 0)
+	t.Equal(tp3.DroppedCount(), 1)
+	let s4 = tr3.StartSpan("after-shutdown")
+	s4.End()
+	t.Equal(tp3.DroppedCount(), 2)
+	let called = box false
+	match tp3.FlushWith((batch: List[SpanData]) => {
+		_ = batch
+		*called = true
+		.Ok(.())
+	}) {
+		.Ok(n) => t.Equal(n, 0)
+		.Err(e) => t.Fail("FlushWith after Shutdown should be no-op: " + e)
+	}
+	t.Assert(!(*called), "FlushWith after Shutdown must not invoke exporter")
+}
+
+@Test
+fun TestP0JsonUnicodeEscapesAndInvalidResponse(t: ^testing.Test) {
+	// OT-3: \uXXXX (including surrogate pairs), \b, \f decode correctly.
+	match ParseOtlpPartialSuccess("{\"partialSuccess\":{\"rejectedSpans\":\"2\",\"errorMessage\":\"bad \\u4e2d\\u6587\"}}", "rejectedSpans") {
+		.Ok(ps) => {
+			t.Assert(ps.hasPartial, "expected partialSuccess")
+			t.Equal(ps.rejectedCount, 2)
+			t.Equal(ps.errorMessage, "bad 中文")
+		}
+		.Err(e) => t.Fail("unicode parse failed: " + e)
+	}
+	match ParseOtlpPartialSuccess("{\"partialSuccess\":{\"rejectedSpans\":1,\"errorMessage\":\"\\uD83D\\uDE00\"}}", "rejectedSpans") {
+		.Ok(ps) => t.Equal(ps.errorMessage, "😀")
+		.Err(e) => t.Fail("surrogate pair parse failed: " + e)
+	}
+	match ParseOtlpPartialSuccess("{\"partialSuccess\":{\"rejectedSpans\":1,\"errorMessage\":\"a\\bb\\fc\"}}", "rejectedSpans") {
+		.Ok(ps) => t.Assert(ps.errorMessage.Len() == 5, "expected 5 bytes for a\\bb\\fc")
+		.Err(e) => t.Fail("control escape parse failed: " + e)
+	}
+	// Invalid JSON must return an error instead of silently succeeding.
+	match ParseOtlpPartialSuccess("not-json", "rejectedSpans") {
+		.Ok(_) => t.Fail("invalid JSON must fail")
+		.Err(e) => t.Assert(e.Len() > 0, "expected parse error message")
+	}
+	match ParseOtlpPartialSuccess("{\"partialSuccess\":{\"rejectedSpans\":1}} trailing", "rejectedSpans") {
+		.Ok(_) => t.Fail("trailing data must fail")
+		.Err(_) => {}
+	}
+	match ParseOtlpPartialSuccess("", "rejectedSpans") {
+		.Ok(ps) => t.Assert(!ps.hasPartial, "empty body is valid with no partialSuccess")
+		.Err(e) => t.Fail("empty body should be accepted: " + e)
+	}
+	match ParseOtlpPartialSuccess("{\"partialSuccess\":{\"rejectedSpans\":1,\"errorMessage\":\"\\uZZZZ\"}}", "rejectedSpans") {
+		.Ok(_) => t.Fail("invalid unicode escape must fail")
+		.Err(_) => {}
+	}
+}
+
+@Test
+fun TestP0MetricConflictsAndSeriesLimit(t: ^testing.Test) {
+	// OT-8: same metric name registered with different instrument types is reported as conflict
+	// and does not overwrite the original instrument.
+	let res = Resource.New("conflict-svc")
+	let mp = MeterProvider.NewWithStartTime(res, 1710000000000000000)
+	let meter = mp.Meter("conflict.meter")
+	let counter = meter.Counter("shared.name", "Counter", "1")
+	counter.Add(1.0, [])
+	let gauge = meter.Gauge("shared.name", "Gauge", "1")
+	gauge.Set(5.0, [])
+	t.Equal(meter.ConflictCount(), 1)
+	let conflicts = meter.Conflicts()
+	t.Assert(conflicts.Len() == 1 && conflicts[0].Contains("shared.name"), "conflict message mentions metric name")
+	let rm = mp.CollectMetricsAt(1710000001000000000)
+	t.Equal(rm.scopeMetrics.Len(), 1)
+	let metrics = rm.scopeMetrics[0].metrics
+	var sharedCount: I64 = 0
+	var mi: I64 = 0
+	for mi < metrics.Len() {
+		if metrics[mi].name == "shared.name" {
+			sharedCount += 1
+		}
+		mi += 1
+	}
+	t.Equal(sharedCount, 1)
+
+	// OT-8: series cardinality limit drops new series and reports dropped count.
+	let capped = meter.Counter("cardinality.test", "Cardinality", "1")
+	var i: I64 = 0
+	for i < MAX_SERIES_PER_INSTRUMENT + 5 {
+		capped.Add(1.0, [Attribute.Int("id", i)])
+		i += 1
+	}
+	t.Equal(capped.DroppedSeries(), 5)
+	let rm2 = mp.CollectMetricsAt(1710000002000000000)
+	var capPoints: I64 = 0
+	var si: I64 = 0
+	for si < rm2.scopeMetrics[0].metrics.Len() {
+		if rm2.scopeMetrics[0].metrics[si].name == "cardinality.test" {
+			match rm2.scopeMetrics[0].metrics[si].data {
+				.Sum(sd) => {
+					capPoints = sd.dataPoints.Len()
+				}
+				_ => {}
+			}
+		}
+		si += 1
+	}
+	t.Equal(capPoints, MAX_SERIES_PER_INSTRUMENT)
+}
+
+@Test
+fun TestP0RandomFallbackObservable(t: ^testing.Test) {
+	// OT-7: fallback path is observable via RandomFallbackCount().
+	ResetRandomFallbackCount()
+	t.Equal(RandomFallbackCount(), 0)
+	let fallback = SecureRandomBytesWith(8, () => .Err("no entropy source"))
+	t.Equal(fallback.Len(), 8)
+	t.Equal(RandomFallbackCount(), 1)
+
+	let okBytes: List[U8] = [1 as U8, 2 as U8, 3 as U8, 4 as U8, 5 as U8, 6 as U8, 7 as U8, 8 as U8]
+	let direct = SecureRandomBytesWith(8, () => .Ok(okBytes))
+	t.Equal(direct.Len(), 8)
+	t.Equal(RandomFallbackCount(), 1)
+
+	let short = SecureRandomBytesWith(8, () => .Ok([1 as U8, 2 as U8]))
+	t.Equal(short.Len(), 8)
+	t.Equal(RandomFallbackCount(), 2)
+	ResetRandomFallbackCount()
+	t.Equal(RandomFallbackCount(), 0)
+}
+
+@Test
+fun TestOpt7JsonControlEscapesExporterDrainConcurrencyAndNanInf(t: ^testing.Test) {
+	// OT-OPT-7: AppendJsonStr escapes control chars.
+	let sb = StringBuilder.New()
+	AppendJsonStr(sb, "a\x08b\x0Cc\nd\re\tf\x01")
+	t.Equal(sb.Build(), "\"a\\bb\\fc\\nd\\re\\tf\\u0001\"")
+
+	// MemorySpanExporter Drain/Reset.
+	let mem = MemorySpanExporter.New()
+	let tp = TracerProvider.New(Resource.New("drain-svc"))
+	let tr = tp.Tracer("drain")
+	let s1 = tr.StartSpan("a")
+	s1.End()
+	let s2 = tr.StartSpan("b")
+	s2.End()
+	t.Equal(tp.PendingCount(), 2)
+	let all = tp.DrainAll()
+	t.Equal(all.Len(), 2)
+	t.Equal(tp.PendingCount(), 0)
+	mem.Export(all)
+	t.Equal(mem.Len(), 2)
+	let drained = mem.Drain()
+	t.Equal(drained.Len(), 2)
+	t.Equal(mem.Len(), 0)
+	mem.Export(all)
+	t.Equal(mem.Len(), 2)
+	mem.Reset()
+	t.Equal(mem.Len(), 0)
+
+	// Concurrent shared Span and Meter mutations.
+	let mp = MeterProvider.NewWithStartTime(Resource.New("conc-svc"), 1710000000000000000)
+	let meter = mp.Meter("conc")
+	let counter = meter.Counter("conc.counter", "Concurrent", "1")
+	let sharedSpan = tr.StartSpan("concurrent-span")
+	let tasks: List[Task[I64]] = []
+	var ti: I64 = 0
+	for ti < 4 {
+		tasks.Push(spawn {
+			var k: I64 = 0
+			for k < 100 {
+				counter.Add(1.0, [Attribute.Str("worker", "w")])
+				sharedSpan.SetAttribute(Attribute.Int("count", k))
+				sharedSpan.AddEvent("tick", [Attribute.Int("k", k)])
+				k += 1
+			}
+			1
+		})
+		ti += 1
+	}
+	var joined: I64 = 0
+	var ji: I64 = 0
+	for ji < tasks.Len() {
+		joined += tasks[ji].Join()
+		ji += 1
+	}
+	t.Equal(joined, 4)
+	t.Assert(ApproxEq(counter.Get([Attribute.Str("worker", "w")]), 400.0, 1e-6), "concurrent counter == 400")
+	sharedSpan.End()
+	let snap = sharedSpan.Snapshot()
+	t.Equal(snap.events.Len(), 400)
+
+	// NaN/Inf boundary filtering.
+	let c = meter.Counter("nan.counter", "", "1")
+	let nan = 0.0 / 0.0
+	let inf = 1.0 / 0.0
+	c.Add(nan, [])
+	c.Add(inf, [])
+	c.Add(-1.0, [])
+	t.Assert(ApproxEq(c.Get([]), 0.0, 1e-9), "counter ignores NaN/Inf/negative")
+	let g = meter.Gauge("nan.gauge", "", "1")
+	g.Set(2.5, [])
+	g.Set(nan, [])
+	t.Assert(ApproxEq(g.Get([]), 2.5, 1e-9), "gauge ignores NaN")
+	let h = meter.HistogramWithBounds("nan.hist", "", "1", [1.0, 5.0])
+	h.Record(nan, [])
+	h.Record(2.0, [])
+	let rm = mp.CollectMetricsAt(1710000001000000000)
+	var histCount: I64 = 0
+	var mi: I64 = 0
+	for mi < rm.scopeMetrics[0].metrics.Len() {
+		if rm.scopeMetrics[0].metrics[mi].name == "nan.hist" {
+			match rm.scopeMetrics[0].metrics[mi].data {
+				.Histogram(pts) => {
+					histCount = pts[0].count
+				}
+				_ => {}
+			}
+		}
+		mi += 1
+	}
+	t.Equal(histCount, 1)
+}

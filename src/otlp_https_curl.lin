@@ -1,22 +1,23 @@
 //! HTTPS transport for `OtlpHttpExporter` backed by system `curl` via `std.process.Command` (no shell).
+//!
+//! Headers and body are passed via a temporary `curl -K` config file (not command-line arguments)
+//! so credentials and payloads do not appear in the process table.
 
 @file:When(BuildTarget.HAS_NET && (BuildTarget.OS == .Windows || BuildTarget.IS_UNIX))
 
+import std.fs
 import std.http
+import std.os
 import std.process
+import std.rand
 import std.strings
 
+pub const DEFAULT_CURL_TIMEOUT_MS: I64 = 10000
+
+/// Default maximum time (ms) for curl requests when `timeoutMs <= 0`.
+
 fun OtlpFindSubstr(s: String, needle: String) -> I64 {
-	let n = needle.Len()
-	if n == 0 { return 0 }
-	if n > s.Len() { return -1 }
-	var i = 0
-	let limit = s.Len() - n
-	for i <= limit {
-		if s.Slice(i, i + n) == needle { return i }
-		i += 1
-	}
-	-1
+	s.IndexOf(needle)
 }
 
 fun OtlpUnwrapFinalHttpResponse(raw: String) -> String {
@@ -35,7 +36,104 @@ fun OtlpUnwrapFinalHttpResponse(raw: String) -> String {
 	raw.Slice(start, raw.Len())
 }
 
+/// Formats a timeout in milliseconds as a fractional-seconds string accepted by `curl --max-time`.
+pub fun FormatCurlMaxTimeMs(timeoutMs: I64) -> String {
+	let effective = if timeoutMs > 0 { timeoutMs } else { DEFAULT_CURL_TIMEOUT_MS }
+	let secs = effective / 1000
+	let frac = effective % 1000
+	if frac == 0 { return I64ToString(secs) }
+	let fracStr = if frac < 10 {
+		"00" + I64ToString(frac)
+	} else if frac < 100 {
+		"0" + I64ToString(frac)
+	} else {
+		I64ToString(frac)
+	}
+	I64ToString(secs) + "." + fracStr
+}
+
+fun EscapeCurlConfigValue(s: String) -> String {
+	let sb = StringBuilder.New()
+	var i = 0
+	for i < s.Len() {
+		let b = s.ByteAt(i)
+		if b == b'\\' {
+			sb.Append("\\\\")
+		} else if b == b'"' {
+			sb.Append("\\\"")
+		} else if b == b'\n' {
+			sb.Append("\\n")
+		} else if b == b'\r' {
+			sb.Append("\\r")
+		} else if b == b'\t' {
+			sb.Append("\\t")
+		} else {
+			sb.AppendByte(b)
+		}
+		i += 1
+	}
+	sb.Build()
+}
+
+/// Builds a `curl -K` config file containing headers and raw POST body.
+pub fun BuildCurlConfig(req: OtlpHttpRequest) -> String {
+	let sb = StringBuilder.New()
+	for k, v in req.headers {
+		sb.Append("header = \"")
+		sb.Append(EscapeCurlConfigValue(k + ": " + v))
+		sb.Append("\"\n")
+	}
+	sb.Append("data-raw = \"")
+	sb.Append(EscapeCurlConfigValue(req.body))
+	sb.Append("\"\n")
+	sb.Build()
+}
+
+fun HexTagBytes(bs: List[U8]) -> String {
+	let hex = "0123456789abcdef"
+	let sb = StringBuilder.New()
+	var i = 0
+	for i < bs.Len() {
+		let v = bs[i] as I64
+		sb.AppendByte(hex.ByteAt(v >> 4 & 15))
+		sb.AppendByte(hex.ByteAt(v & 15))
+		i += 1
+	}
+	sb.Build()
+}
+
+fun TempCurlConfigPath() -> String ! String {
+	let bs = match rand.RandomBytes(8) {
+		.Ok(v) => v
+		.Err(e) => return .Err("https: failed to generate temp file name: " + e.ToString())
+	}
+	let dir = match os.LookupEnv("TMPDIR") {
+		.Some(v) => if v.Trim() != "" { v.Trim() } else { "/tmp" }
+		.None => "/tmp"
+	}
+	var cleanDir = dir
+	for cleanDir.Len() > 1 && cleanDir.ByteAt(cleanDir.Len() - 1) == b'/' {
+		cleanDir = cleanDir.Slice(0, cleanDir.Len() - 1)
+	}
+	.Ok(cleanDir + "/lin-otel-curl-" + HexTagBytes(bs) + ".cfg")
+}
+
 fun ExecuteOtlpHttpsCurl(req: OtlpHttpRequest) -> http.Response ! OtlpError {
+	if let .Err(e) = OtlpValidateHeaders(req.headers) {
+		return .Err(OtlpError.InvalidConfig(e))
+	}
+	let cfgPath = match TempCurlConfigPath() {
+		.Ok(p) => p
+		.Err(e) => return .Err(OtlpError.Transport(e))
+	}
+	match fs.WriteText(cfgPath, BuildCurlConfig(req)) {
+		.Ok(_) => {}
+		.Err(e) => return .Err(OtlpError.Transport("https: failed to write curl config: " + e.ToString()))
+	}
+	defer {
+		_ = fs.Remove(cfgPath)
+	}
+
 	var cmd = process.Command.New("curl")
 	cmd.Arg("-sS")
 	cmd.Arg("-i")
@@ -43,20 +141,10 @@ fun ExecuteOtlpHttpsCurl(req: OtlpHttpRequest) -> http.Response ! OtlpError {
 	cmd.Arg("--http1.1")
 	cmd.Arg("-X")
 	cmd.Arg("POST")
-	if req.timeoutMs > 0 {
-		var secs = (req.timeoutMs + 999) / 1000
-		if secs < 1 {
-			secs = 1
-		}
-		cmd.Arg("--max-time")
-		cmd.Arg(I64ToString(secs))
-	}
-	for k, v in req.headers {
-		cmd.Arg("-H")
-		cmd.Arg(k + ": " + v)
-	}
-	cmd.Arg("--data-raw")
-	cmd.Arg(req.body)
+	cmd.Arg("--max-time")
+	cmd.Arg(FormatCurlMaxTimeMs(req.timeoutMs))
+	cmd.Arg("-K")
+	cmd.Arg(cfgPath)
 	cmd.Arg(req.url)
 
 	let out = match cmd.Output() {
