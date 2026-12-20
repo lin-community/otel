@@ -574,6 +574,11 @@ fun MetricInstrumentKey(name: String, kind: String) -> String {
 	kind + "\x1F" + name
 }
 
+/// Builds the diagnostic recorded when a metric name is registered with a different instrument type.
+fun MetricConflictMessage(name: String) -> String {
+	"otel: metric name '" + name + "' already registered with a different instrument type"
+}
+
 struct CounterSlot {
 	val: ?Counter
 }
@@ -636,7 +641,7 @@ def Meter {
 			match cur.typeByName.Get(name) {
 				.Some(existingType) => {
 					if existingType != "counter" {
-						cur.conflicts.Push("otel: metric name '" + name + "' already registered with a different instrument type")
+						cur.conflicts.Push(MetricConflictMessage(name))
 					}
 				}
 				.None => {
@@ -675,7 +680,7 @@ def Meter {
 			match cur.typeByName.Get(name) {
 				.Some(existingType) => {
 					if existingType != "updowncounter" {
-						cur.conflicts.Push("otel: metric name '" + name + "' already registered with a different instrument type")
+						cur.conflicts.Push(MetricConflictMessage(name))
 					}
 				}
 				.None => {
@@ -714,7 +719,7 @@ def Meter {
 			match cur.typeByName.Get(name) {
 				.Some(existingType) => {
 					if existingType != "gauge" {
-						cur.conflicts.Push("otel: metric name '" + name + "' already registered with a different instrument type")
+						cur.conflicts.Push(MetricConflictMessage(name))
 					}
 				}
 				.None => {
@@ -759,7 +764,7 @@ def Meter {
 			match cur.typeByName.Get(name) {
 				.Some(existingType) => {
 					if existingType != "histogram" {
-						cur.conflicts.Push("otel: metric name '" + name + "' already registered with a different instrument type")
+						cur.conflicts.Push(MetricConflictMessage(name))
 					}
 				}
 				.None => {

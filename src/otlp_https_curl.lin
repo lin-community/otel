@@ -1,7 +1,8 @@
 //! HTTPS transport for `OtlpHttpExporter` backed by system `curl` via `std.process.Command` (no shell).
 //!
 //! Headers and body are passed via a temporary `curl -K` config file (not command-line arguments)
-//! so credentials and payloads do not appear in the process table.
+//! so credentials and payloads do not appear in the process table. On Unix the file is created
+//! atomically with mode `0600` by `mktemp`, so there is no window in which credentials are readable.
 
 @file:When(BuildTarget.HAS_NET && (BuildTarget.OS == .Windows || BuildTarget.IS_UNIX))
 
@@ -102,58 +103,47 @@ fun HexTagBytes(bs: List[U8]) -> String {
 	sb.Build()
 }
 
-fun TempCurlConfigPath() -> String ! String {
-	let bs = match rand.RandomBytes(8) {
-		.Ok(v) => v
-		.Err(e) => return .Err("https: failed to generate temp file name: " + e.ToString())
-	}
+fun TempDirPath() -> String {
 	let dir = match os.LookupEnv("TMPDIR") {
 		.Some(v) => if v.Trim() != "" { v.Trim() } else { "/tmp" }
-		.None => "/tmp"
+		.None => {
+			match os.LookupEnv("TEMP") {
+				.Some(v) => if v.Trim() != "" { v.Trim() } else { "/tmp" }
+				.None => {
+					match os.LookupEnv("TMP") {
+						.Some(v) => if v.Trim() != "" { v.Trim() } else { "/tmp" }
+						.None => "/tmp"
+					}
+				}
+			}
+		}
 	}
 	var cleanDir = dir
 	for cleanDir.Len() > 1 && cleanDir.ByteAt(cleanDir.Len() - 1) == b'/' {
 		cleanDir = cleanDir.Slice(0, cleanDir.Len() - 1)
 	}
-	.Ok(cleanDir + "/lin-otel-curl-" + HexTagBytes(bs) + ".cfg")
+	cleanDir
 }
 
+/// Creates a fresh temporary curl config owned by the current user (mode `0600` on Unix)
+/// and writes `config` into it, returning the path. On Unix `mktemp` creates the file
+/// atomically with restrictive permissions before any credentials are written.
 @When(BuildTarget.IS_UNIX)
-fun RestrictCurlConfigPermissions(path: String) -> Unit ! String {
-	var cmd = process.Command.New("chmod")
-	cmd.Arg("600")
-	cmd.Arg(path)
-	match cmd.Status() {
-		.Ok(code) => {
-			if code != 0 {
-				return .Err("https: chmod 600 failed with status " + I64ToString(code))
-			}
-			.Ok(.())
-		}
-		.Err(e) => .Err("https: chmod 600 failed: " + e.ToString())
+fun CreateSecureCurlConfigFile(config: String) -> String ! String {
+	let template = TempDirPath() + "/lin-otel-curl-XXXXXX"
+	var cmd = process.Command.New("mktemp")
+	cmd.Arg(template)
+	let out = match cmd.Output() {
+		.Ok(o) => o
+		.Err(e) => return .Err("https: failed to create secure curl config: " + e.ToString())
 	}
-}
-
-@When(!BuildTarget.IS_UNIX)
-fun RestrictCurlConfigPermissions(path: String) -> Unit ! String {
-	_ = path
-	.Ok(.())
-}
-
-/// Creates `path` empty, restricts it to owner-only permissions on Unix, then writes `config`.
-/// Failing to restrict permissions aborts before any credentials are written.
-fun WriteCurlConfigFile(path: String, config: String) -> Unit ! String {
-	match fs.WriteText(path, "") {
-		.Ok(_) => {}
-		.Err(e) => return .Err("https: failed to create curl config: " + e.ToString())
+	if !out.Success() {
+		let detail = out.stderr.Trim()
+		let msg = if detail != "" { "https: mktemp exited with status " + I64ToString(out.status) + ": " + detail } else { "https: mktemp exited with status " + I64ToString(out.status) }
+		return .Err(msg)
 	}
-	match RestrictCurlConfigPermissions(path) {
-		.Ok(_) => {}
-		.Err(e) => {
-			_ = fs.Remove(path)
-			return .Err(e)
-		}
-	}
+	let path = out.stdout.Trim()
+	if path == "" { return .Err("https: mktemp returned an empty path") }
 	match fs.WriteText(path, config) {
 		.Ok(_) => {}
 		.Err(e) => {
@@ -161,7 +151,22 @@ fun WriteCurlConfigFile(path: String, config: String) -> Unit ! String {
 			return .Err("https: failed to write curl config: " + e.ToString())
 		}
 	}
-	.Ok(.())
+	.Ok(path)
+}
+
+/// Creates a fresh temporary curl config file with a random name and writes `config` into it.
+@When(!BuildTarget.IS_UNIX)
+fun CreateSecureCurlConfigFile(config: String) -> String ! String {
+	let bs = match rand.RandomBytes(8) {
+		.Ok(v) => v
+		.Err(e) => return .Err("https: failed to generate temp file name: " + e.ToString())
+	}
+	let path = TempDirPath() + "/lin-otel-curl-" + HexTagBytes(bs) + ".cfg"
+	match fs.WriteText(path, config) {
+		.Ok(_) => {}
+		.Err(e) => return .Err("https: failed to write curl config: " + e.ToString())
+	}
+	.Ok(path)
 }
 
 /// Best-effort wipe (truncate to empty) then delete a temporary curl config file.
@@ -174,12 +179,8 @@ fun ExecuteOtlpHttpsCurl(req: OtlpHttpRequest) -> http.Response ! OtlpError {
 	if let .Err(e) = OtlpValidateHeaders(req.headers) {
 		return .Err(OtlpError.InvalidConfig(e))
 	}
-	let cfgPath = match TempCurlConfigPath() {
+	let cfgPath = match CreateSecureCurlConfigFile(BuildCurlConfig(req)) {
 		.Ok(p) => p
-		.Err(e) => return .Err(OtlpError.Transport(e))
-	}
-	match WriteCurlConfigFile(cfgPath, BuildCurlConfig(req)) {
-		.Ok(_) => {}
 		.Err(e) => return .Err(OtlpError.Transport(e))
 	}
 	defer {

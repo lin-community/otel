@@ -681,7 +681,7 @@ fun TestP0MetricConflictsAndSeriesLimit(t: ^testing.Test) {
 	gauge.Set(5.0, [])
 	t.Equal(meter.ConflictCount(), 1)
 	let conflicts = meter.Conflicts()
-	t.Assert(conflicts.Len() == 1 && conflicts[0].Contains("shared.name"), "conflict message mentions metric name")
+	t.Assert(conflicts.Len() == 1 && conflicts[0] == "otel: metric name 'shared.name' already registered with a different instrument type", "conflict message is canonical and mentions metric name")
 	let rm = mp.CollectMetricsAt(1710000001000000000)
 	t.Equal(rm.scopeMetrics.Len(), 1)
 	let metrics = rm.scopeMetrics[0].metrics
@@ -757,6 +757,24 @@ fun TestP0MetricConflictsAndSeriesLimit(t: ^testing.Test) {
 		si += 1
 	}
 	t.Equal(capPoints, MAX_SERIES_PER_INSTRUMENT)
+
+	// OT-8: every instrument registration path records the same canonical conflict message.
+	let dp = MeterProvider.NewWithStartTime(res, 1710000000000000000)
+	let dm = dp.Meter("conflict.dedupe")
+	_ = dm.Counter("all.types", "Counter", "1")
+	_ = dm.UpDownCounter("all.types", "UpDownCounter", "1")
+	_ = dm.Gauge("all.types", "Gauge", "1")
+	_ = dm.Histogram("all.types", "Histogram", "1")
+	_ = dm.Gauge("reverse.types", "Gauge", "1")
+	_ = dm.Counter("reverse.types", "Counter", "1")
+	t.Equal(dm.ConflictCount(), 4)
+	let dconf = dm.Conflicts()
+	var di: I64 = 0
+	for di < dconf.Len() {
+		let expected = if dconf[di].Contains("all.types") { "otel: metric name 'all.types' already registered with a different instrument type" } else { "otel: metric name 'reverse.types' already registered with a different instrument type" }
+		t.Equal(dconf[di], expected)
+		di += 1
+	}
 }
 
 @Test

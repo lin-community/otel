@@ -436,17 +436,18 @@ fun TestP0ChunkSizeValidationAndCurlConfigPermissions(t: ^testing.Test) {
 		t.Fail("empty chunk size must be rejected")
 	}
 
-	// OT-4: curl -K config is created with owner-only 0600 permissions before credentials are written.
+	// OT-4: curl -K config is created atomically with owner-only 0600 permissions (no chmod window).
 	if os.HostOS() == "windows" { return }
-	let dir = t.TempDir()
-	let cfgPath = dir + "/lin-otel-secret.cfg"
 	let cfg = "header = \"Authorization: Bearer secret-token\"\n"
-	match WriteCurlConfigFile(cfgPath, cfg) {
-		.Ok(_) => {}
+	let cfgPath = match CreateSecureCurlConfigFile(cfg) {
+		.Ok(p) => p
 		.Err(e) => {
-			t.Fail("WriteCurlConfigFile failed: " + e)
+			t.Fail("CreateSecureCurlConfigFile failed: " + e)
 			return
 		}
+	}
+	defer {
+		WipeAndRemoveCurlConfig(cfgPath)
 	}
 	match fs.ReadText(cfgPath) {
 		.Ok(txt) => t.Equal(txt, cfg)
