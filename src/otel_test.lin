@@ -890,3 +890,301 @@ fun TestOpt7JsonControlEscapesExporterDrainConcurrencyAndNanInf(t: ^testing.Test
 	}
 	t.Equal(histCount, 1)
 }
+
+// ============================================================================
+// O2-6: Batch queue compaction, backpressure, requeue, and batch buffer regression
+// ============================================================================
+
+fun OptTestSpans(prefix: String, count: I64, res: Resource, scope: InstrumentationScope) -> List[SpanData] {
+	let tid = match TraceId.FromHex("4bf92f3577b34da6a3ce929d0e0e4736") {
+		.Ok(v) => v
+		.Err(_) => TraceId.Zero()
+	}
+	let sid = match SpanId.FromHex("00f067aa0ba902b7") {
+		.Ok(v) => v
+		.Err(_) => SpanId.Zero()
+	}
+	let ctx = SpanContext.New(tid, sid, TraceFlags.Sampled(), TraceState.Empty(), false)
+	let out: List[SpanData] = List[SpanData].WithCapacity(if count > 0 { count } else { 0 })
+	var i = 0
+	for i < count {
+		out.Push(SpanData{
+			context: ctx
+			parentSpanId: SpanId.Zero()
+			name: prefix + I64ToString(i)
+			kind: SpanKind.Internal
+			startTimeUnixNanos: 1710000000000000000
+			endTimeUnixNanos: 1710000000050000000
+			attributes: []
+			events: []
+			links: []
+			status: SpanStatus.Unset
+			resource: res
+			scope: scope
+		})
+		i += 1
+	}
+	out
+}
+
+fun OptCountSubstr(s: String, needle: String) -> I64 {
+	if needle.Len() == 0 || s.Len() < needle.Len() { return 0 }
+	var count: I64 = 0
+	var pos: I64 = 0
+	for pos < s.Len() {
+		let idx = s.Slice(pos, s.Len()).IndexOf(needle)
+		if idx < 0 { break }
+		count += 1
+		pos += idx + needle.Len()
+	}
+	count
+}
+
+@Test
+fun TestOptLargeQueueCompactionFifoBackpressureAndRequeue(t: ^testing.Test) {
+	let res = Resource.New("opt-queue")
+	let scope = InstrumentationScope.New("opt.queue", "0.1.0")
+
+	// Large queue: head offset + threshold compaction across multiple drains and tail pushes.
+	let tp = TracerProvider.New(res).WithMaxBatchSize(64).WithMaxQueueSize(1500)
+	tp.RequeueBatch(OptTestSpans("q-", 1200, res, scope))
+	t.Equal(tp.PendingCount(), 1200)
+	t.Equal(tp.DroppedCount(), 0)
+	let b1 = tp.DrainBatch(300)
+	t.Equal(b1.Len(), 300)
+	t.Equal(b1[0].name, "q-0")
+	t.Equal(b1[299].name, "q-299")
+	t.Equal(tp.PendingCount(), 900)
+	let b2 = tp.DrainBatch(300)
+	t.Equal(b2.Len(), 300)
+	t.Equal(b2[0].name, "q-300")
+	t.Equal(b2[299].name, "q-599")
+	t.Equal(tp.PendingCount(), 600)
+	let tr = tp.Tracer("opt.queue.push")
+	var pi = 0
+	for pi < 200 {
+		let sp = tr.StartSpan("n-" + I64ToString(pi))
+		sp.End()
+		pi += 1
+	}
+	t.Equal(tp.PendingCount(), 800)
+	t.Equal(tp.DroppedCount(), 0)
+	let b3 = tp.DrainBatch(250)
+	t.Equal(b3.Len(), 250)
+	t.Equal(b3[0].name, "q-600")
+	t.Equal(b3[249].name, "q-849")
+	t.Equal(tp.PendingCount(), 550)
+	let rest = tp.DrainAll()
+	t.Equal(rest.Len(), 550)
+	t.Equal(rest[0].name, "q-850")
+	t.Equal(rest[349].name, "q-1199")
+	t.Equal(rest[350].name, "n-0")
+	t.Equal(rest[549].name, "n-199")
+	t.Equal(tp.PendingCount(), 0)
+	t.Equal(tp.DrainAll().Len(), 0)
+
+	// Backpressure uses logical queue length after partial drain (not retained prefix length).
+	let tp2 = TracerProvider.New(res).WithMaxBatchSize(16).WithMaxQueueSize(100)
+	tp2.RequeueBatch(OptTestSpans("b-", 130, res, scope))
+	t.Equal(tp2.PendingCount(), 100)
+	t.Equal(tp2.DroppedCount(), 30)
+	let d1 = tp2.DrainBatch(40)
+	t.Equal(d1.Len(), 40)
+	t.Equal(d1[0].name, "b-0")
+	t.Equal(d1[39].name, "b-39")
+	t.Equal(tp2.PendingCount(), 60)
+	let tr2 = tp2.Tracer("opt.backpressure")
+	var bi = 0
+	for bi < 50 {
+		let sp = tr2.StartSpan("bp-" + I64ToString(bi))
+		sp.End()
+		bi += 1
+	}
+	t.Equal(tp2.PendingCount(), 100)
+	t.Equal(tp2.DroppedCount(), 40)
+	let d2 = tp2.DrainAll()
+	t.Equal(d2.Len(), 100)
+	t.Equal(d2[0].name, "b-40")
+	t.Equal(d2[59].name, "b-99")
+	t.Equal(d2[60].name, "bp-0")
+	t.Equal(d2[99].name, "bp-39")
+
+	// Requeue failed batch at front with non-zero head, trimming overflow from the tail.
+	let tp3 = TracerProvider.New(res).WithMaxBatchSize(2).WithMaxQueueSize(5)
+	tp3.RequeueBatch(OptTestSpans("r-", 5, res, scope))
+	let failed = tp3.DrainBatch(2)
+	t.Equal(failed.Len(), 2)
+	t.Equal(failed[0].name, "r-0")
+	t.Equal(failed[1].name, "r-1")
+	t.Equal(tp3.PendingCount(), 3)
+	let tr3 = tp3.Tracer("opt.requeue.tail")
+	var ti = 0
+	for ti < 2 {
+		let sp = tr3.StartSpan("tail-" + I64ToString(ti))
+		sp.End()
+		ti += 1
+	}
+	t.Equal(tp3.PendingCount(), 5)
+	tp3.RequeueBatch(failed)
+	t.Equal(tp3.PendingCount(), 5)
+	t.Equal(tp3.DroppedCount(), 2)
+	let merged = tp3.DrainAll()
+	t.Equal(merged.Len(), 5)
+	t.Equal(merged[0].name, "r-0")
+	t.Equal(merged[1].name, "r-1")
+	t.Equal(merged[2].name, "r-2")
+	t.Equal(merged[3].name, "r-3")
+	t.Equal(merged[4].name, "r-4")
+
+	// Shutdown counts only logically queued spans, not the consumed prefix.
+	let tp4 = TracerProvider.New(res).WithMaxBatchSize(2).WithMaxQueueSize(5)
+	tp4.RequeueBatch(OptTestSpans("s-", 5, res, scope))
+	let sd = tp4.DrainBatch(2)
+	t.Equal(sd.Len(), 2)
+	t.Equal(tp4.PendingCount(), 3)
+	tp4.Shutdown()
+	t.Equal(tp4.PendingCount(), 0)
+	t.Equal(tp4.DroppedCount(), 3)
+
+	// Large FlushWith error requeues the failed batch ahead of remaining queue.
+	let tp5 = TracerProvider.New(res).WithMaxBatchSize(64).WithMaxQueueSize(1000)
+	tp5.RequeueBatch(OptTestSpans("f-", 200, res, scope))
+	let calls = box TraceI64Slot{ val: 0 }
+	let firstLen = box TraceI64Slot{ val: 0 }
+	match tp5.FlushWith((batch: List[SpanData]) => {
+		calls.val += 1
+		if calls.val == 1 {
+			firstLen.val = batch.Len()
+			return .Ok(.())
+		}
+		if calls.val == 2 { return .Err("fail-second") }
+		.Ok(.())
+	}) {
+		.Ok(_) => t.Fail("expected FlushWith error on second batch")
+		.Err(e) => t.Equal(e, "fail-second")
+	}
+	t.Equal(calls.val, 2)
+	t.Equal(firstLen.val, 64)
+	t.Equal(tp5.PendingCount(), 136)
+	t.Equal(tp5.DroppedCount(), 0)
+	let retryMem = MemorySpanExporter.New()
+	match tp5.FlushWith((batch: List[SpanData]) => {
+		retryMem.Export(batch)
+		.Ok(.())
+	}) {
+		.Ok(n) => t.Equal(n, 136)
+		.Err(e) => t.Fail("retry FlushWith failed: " + e)
+	}
+	let retrySpans = retryMem.Spans()
+	t.Equal(retrySpans.Len(), 136)
+	t.Equal(retrySpans[0].name, "f-64")
+	t.Equal(retrySpans[135].name, "f-199")
+	t.Equal(tp5.PendingCount(), 0)
+
+	// MemorySpanExporter large batch Export/Spans/Drain.
+	let mem = MemorySpanExporter.New()
+	let large = OptTestSpans("m-", 600, res, scope)
+	mem.Export(large)
+	t.Equal(mem.Len(), 600)
+	let copied = mem.Spans()
+	t.Equal(copied.Len(), 600)
+	t.Equal(copied[0].name, "m-0")
+	t.Equal(copied[599].name, "m-599")
+	let drained = mem.Drain()
+	t.Equal(drained.Len(), 600)
+	t.Equal(mem.Len(), 0)
+}
+
+@Test
+fun TestOptLargeBatchEncodeAndRenderRegression(t: ^testing.Test) {
+	let res = Resource.New("opt-encode")
+	let scope = InstrumentationScope.New("opt.encode", "0.1.0")
+
+	// Direct traceId/spanId JSON hex appending preserves parent/link/status payload semantics.
+	let tid = match TraceId.FromHex("0102030405060708090a0b0c0d0e0f10") {
+		.Ok(v) => v
+		.Err(_) => TraceId.Zero()
+	}
+	let sid = match SpanId.FromHex("1112131415161718") {
+		.Ok(v) => v
+		.Err(_) => SpanId.Zero()
+	}
+	let parent = match SpanId.FromHex("2122232425262728") {
+		.Ok(v) => v
+		.Err(_) => SpanId.Zero()
+	}
+	let linkSid = match SpanId.FromHex("3132333435363738") {
+		.Ok(v) => v
+		.Err(_) => SpanId.Zero()
+	}
+	let sp = SpanData{
+		context: SpanContext.New(tid, sid, TraceFlags.Sampled(), TraceState.Empty(), false)
+		parentSpanId: parent
+		name: "hex-check"
+		kind: SpanKind.Client
+		startTimeUnixNanos: 1710000000000000000
+		endTimeUnixNanos: 1710000000050000000
+		attributes: []
+		events: []
+		links: [SpanLink.New(SpanContext.New(tid, linkSid, TraceFlags.Sampled(), TraceState.Empty(), true), [])]
+		status: SpanStatus.Error("bad")
+		resource: res
+		scope: scope
+	}
+	let smallJson = EncodeTracesJson([sp])
+	t.Assert(smallJson.Contains("\"traceId\":\"0102030405060708090a0b0c0d0e0f10\""), "root traceId hex")
+	t.Assert(smallJson.Contains("\"spanId\":\"1112131415161718\""), "root spanId hex")
+	t.Assert(smallJson.Contains("\"parentSpanId\":\"2122232425262728\""), "parent spanId hex")
+	t.Assert(smallJson.Contains("\"spanId\":\"3132333435363738\""), "link spanId hex")
+	t.Assert(smallJson.Contains("\"status\":{\"code\":2,\"message\":\"bad\"}"), "status preserved")
+
+	// Large single-group batch encode.
+	let large = OptTestSpans("enc-", 512, res, scope)
+	let largeJson = EncodeTracesJson(large)
+	t.Equal(OptCountSubstr(largeJson, "\"traceId\":\""), 512)
+	t.Equal(OptCountSubstr(largeJson, "\"spanId\":\""), 512)
+	t.Assert(largeJson.Contains("\"name\":\"enc-0\""), "first encoded span")
+	t.Assert(largeJson.Contains("\"name\":\"enc-511\""), "last encoded span")
+
+	// Multi-resource / multi-scope grouping avoids cross-resource scope key collisions.
+	let resA = Resource.New("res-a")
+	let resB = Resource.New("res-b")
+	let sharedScope = InstrumentationScope.New("shared.scope", "1.0.0")
+	let otherScope = InstrumentationScope.New("other.scope", "1.0.0")
+	let mixed: List[SpanData] = []
+	mixed.Push(OptTestSpans("A-", 2, resA, sharedScope)[0])
+	mixed.Push(OptTestSpans("A-", 2, resA, sharedScope)[1])
+	mixed.Push(OptTestSpans("B-", 2, resB, sharedScope)[0])
+	mixed.Push(OptTestSpans("B-", 2, resB, sharedScope)[1])
+	mixed.Push(OptTestSpans("AT-", 1, resA, otherScope)[0])
+	mixed.Push(OptTestSpans("BT-", 1, resB, otherScope)[0])
+	let mixedJson = EncodeTracesJson(mixed)
+	t.Equal(OptCountSubstr(mixedJson, "\"resource\":{"), 2)
+	t.Equal(OptCountSubstr(mixedJson, "\"scope\":{"), 4)
+	t.Equal(OptCountSubstr(mixedJson, "\"traceId\":\""), 6)
+	let expectedNames: List[String] = ["A-0", "A-1", "B-0", "B-1", "AT-0", "BT-0"]
+	var ai = 0
+	for ai < expectedNames.Len() {
+		let nm = expectedNames[ai]
+		t.Assert(mixedJson.Contains("\"name\":\"" + nm + "\""), "missing span " + nm)
+		ai += 1
+	}
+	t.Assert(mixedJson.IndexOf("\"A-0\"") < mixedJson.IndexOf("\"A-1\""), "A span order")
+	t.Assert(mixedJson.IndexOf("\"shared.scope\"") < mixedJson.IndexOf("\"other.scope\""), "scope order")
+	t.Assert(mixedJson.IndexOf("\"other.scope\"") < mixedJson.IndexOf("\"B-0\""), "resource group order")
+
+	// Large metrics render/collect buffer regression.
+	let mp = MeterProvider.NewWithStartTime(res, 1710000000000000000)
+	let meter = mp.Meter("opt.metrics")
+	let counter = meter.Counter("opt.counter", "Counter", "1")
+	var mi = 0
+	for mi < 300 {
+		counter.Add(1.0, [Attribute.Int("series", mi)])
+		mi += 1
+	}
+	let rm = mp.CollectMetricsAt(1710000001000000000)
+	let metricsJson = EncodeMetricsJson(rm)
+	t.Equal(OptCountSubstr(metricsJson, "\"asDouble\""), 300)
+	t.Equal(OptCountSubstr(metricsJson, "\"startTimeUnixNano\":\""), 300)
+	t.Assert(metricsJson.Contains("\"name\":\"opt.counter\""), "metric name rendered")
+}

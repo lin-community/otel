@@ -207,13 +207,7 @@ fun FormatOtlpHttp11Post(req: OtlpHttpRequest, u: http.ParsedUrl) -> String {
 }
 
 fun OtlpSendAll(conn: net.TcpStream, data: String) -> Unit ! String {
-	var offset = 0
-	for offset < data.Len() {
-		let rem = if offset == 0 { data } else { data.Slice(offset, data.Len()) }
-		let sent = try conn.Send(rem)
-		if sent <= 0 { return .Err("tcp send wrote 0 bytes") }
-		offset += sent
-	}
+	try conn.SendAll(data)
 	.Ok(.())
 }
 

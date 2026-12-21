@@ -94,9 +94,9 @@ def Attribute {
 	/// Creates a string-array attribute.
 
 	pub fun StrArray(key: String, vals: List[String]) -> Attribute {
-		let copy: List[String] = []
-		for v in vals {
-			copy.Push(v)
+		let copy: List[String] = List[String].WithCapacity(vals.Len())
+		if vals.Len() > 0 {
+			copy.AppendSlice(vals[0..vals.Len()])
 		}
 		Attribute{ key: key; value: AttrValue.StrArray(copy) }
 	}
@@ -104,9 +104,9 @@ def Attribute {
 	/// Creates an integer-array attribute.
 
 	pub fun IntArray(key: String, vals: List[I64]) -> Attribute {
-		let copy: List[I64] = []
-		for v in vals {
-			copy.Push(v)
+		let copy: List[I64] = List[I64].WithCapacity(vals.Len())
+		if vals.Len() > 0 {
+			copy.AppendSlice(vals[0..vals.Len()])
 		}
 		Attribute{ key: key; value: AttrValue.IntArray(copy) }
 	}
@@ -145,7 +145,7 @@ fun CloneAttribute(a: Attribute) -> Attribute {
 }
 
 fun CloneAttributes(src: List[Attribute]) -> List[Attribute] {
-	let out: List[Attribute] = []
+	let out: List[Attribute] = List[Attribute].WithCapacity(src.Len())
 	var i = 0
 	for i < src.Len() {
 		out.Push(CloneAttribute(src[i]))
@@ -168,7 +168,7 @@ fun UpsertAttribute(attrs: List[Attribute], attr: Attribute) {
 
 /// Deduplicates (last-write-wins) and sorts attributes by key ascending for canonical identity keys.
 fun CanonicalizeAttributes(attrs: List[Attribute]) -> List[Attribute] {
-	let dedup: List[Attribute] = []
+	let dedup: List[Attribute] = List[Attribute].WithCapacity(attrs.Len())
 	var i = 0
 	for i < attrs.Len() {
 		UpsertAttribute(dedup, attrs[i])
@@ -280,7 +280,7 @@ def Resource {
 	/// Creates a `Resource` from an arbitrary attribute list (deduplicating keys, last-write-wins).
 
 	pub fun FromAttributes(attrs: List[Attribute]) -> Resource {
-		let out: List[Attribute] = []
+		let out: List[Attribute] = List[Attribute].WithCapacity(attrs.Len())
 		var i = 0
 		for i < attrs.Len() {
 			UpsertAttribute(out, attrs[i])

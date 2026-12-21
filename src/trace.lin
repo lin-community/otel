@@ -176,7 +176,7 @@ def SpanOptions {
 	/// Sets initial span links.
 
 	pub fun WithLinks(self, links: List[SpanLink]) -> SpanOptions {
-		let copy: List[SpanLink] = []
+		let copy: List[SpanLink] = List[SpanLink].WithCapacity(links.Len())
 		var i = 0
 		for i < links.Len() {
 			copy.Push(SpanLink.New(links[i].context, links[i].attributes))
@@ -314,10 +314,9 @@ def MemorySpanExporter {
 	pub fun Export(self, spans: List[SpanData]) {
 		self.mu.With((st) => {
 			var cur = *st
-			var i = 0
-			for i < spans.Len() {
-				cur.spans.Push(spans[i])
-				i += 1
+			if spans.Len() > 0 {
+				cur.spans.Reserve(spans.Len())
+				cur.spans.AppendAll(spans)
 			}
 			*st = cur
 		})
@@ -329,12 +328,8 @@ def MemorySpanExporter {
 		let empty: List[SpanData] = []
 		let out = box SpanDataListSlot{ val: empty }
 		self.mu.With((st) => {
-			let copy: List[SpanData] = []
-			var i = 0
-			for i < st.spans.Len() {
-				copy.Push(st.spans[i])
-				i += 1
-			}
+			let copy: List[SpanData] = List[SpanData].WithCapacity(st.spans.Len())
+			copy.AppendAll(st.spans)
 			out.val = copy
 		})
 		out.val
@@ -383,6 +378,7 @@ struct TracerProviderInner {
 	resource: Resource
 	sampler: Sampler
 	pending: List[SpanData]
+	pendingHead: I64
 	maxBatchSize: I64
 	maxQueueSize: I64
 	droppedCount: I64
@@ -404,6 +400,7 @@ def TracerProvider {
 				resource: resource
 				sampler: Sampler.AlwaysOn
 				pending: empty
+				pendingHead: 0
 				maxBatchSize: DEFAULT_MAX_BATCH_SIZE
 				maxQueueSize: DEFAULT_MAX_QUEUE_SIZE
 				droppedCount: 0
@@ -509,7 +506,8 @@ def TracerProvider {
 	pub fun PendingCount(self) -> I64 {
 		let out = box TraceI64Slot{ val: 0 }
 		self.mu.With((st) => {
-			out.val = st.pending.Len()
+			let n = st.pending.Len() - st.pendingHead
+			out.val = if n > 0 { n } else { 0 }
 		})
 		out.val
 	}
@@ -554,7 +552,8 @@ def TracerProvider {
 				}
 				.None => {
 					var cur = *st
-					if cur.pending.Len() < cur.maxQueueSize {
+					let queued = cur.pending.Len() - cur.pendingHead
+					if queued < cur.maxQueueSize {
 						cur.pending.Push(data)
 					} else {
 						cur.droppedCount += 1
@@ -577,21 +576,24 @@ def TracerProvider {
 		let out = box SpanDataListSlot{ val: empty }
 		self.mu.With((st) => {
 			var cur = *st
-			let total = cur.pending.Len()
-			if total == 0 { return }
+			let total = cur.pending.Len() - cur.pendingHead
+			if total <= 0 { return }
 			let take = if maxCount < total { maxCount } else { total }
-			let batch: List[SpanData] = []
-			var i = 0
-			for i < take {
-				batch.Push(cur.pending[i])
-				i += 1
+			let start = cur.pendingHead
+			let end = start + take
+			let batch: List[SpanData] = List[SpanData].WithCapacity(take)
+			batch.AppendSlice(cur.pending[start..end])
+			cur.pendingHead = end
+			if cur.pendingHead >= cur.pending.Len() {
+				cur.pending = []
+				cur.pendingHead = 0
+			} else if cur.pendingHead * 2 >= cur.pending.Len() {
+				let remaining = cur.pending.Len() - cur.pendingHead
+				let compacted: List[SpanData] = List[SpanData].WithCapacity(remaining)
+				compacted.AppendSlice(cur.pending[cur.pendingHead..cur.pending.Len()])
+				cur.pending = compacted
+				cur.pendingHead = 0
 			}
-			let rem: List[SpanData] = []
-			for i < total {
-				rem.Push(cur.pending[i])
-				i += 1
-			}
-			cur.pending = rem
 			*st = cur
 			out.val = batch
 		})
@@ -605,8 +607,22 @@ def TracerProvider {
 		let out = box SpanDataListSlot{ val: empty }
 		self.mu.With((st) => {
 			var cur = *st
-			out.val = cur.pending
+			let total = cur.pending.Len() - cur.pendingHead
+			if total <= 0 {
+				cur.pending = []
+				cur.pendingHead = 0
+				*st = cur
+				return
+			}
+			if cur.pendingHead == 0 {
+				out.val = cur.pending
+			} else {
+				let all: List[SpanData] = List[SpanData].WithCapacity(total)
+				all.AppendSlice(cur.pending[cur.pendingHead..cur.pending.Len()])
+				out.val = all
+			}
 			cur.pending = []
+			cur.pendingHead = 0
 			*st = cur
 		})
 		out.val
@@ -623,30 +639,27 @@ def TracerProvider {
 				*st = cur
 				return
 			}
-			let merged: List[SpanData] = []
-			var i = 0
-			for i < batch.Len() {
-				merged.Push(batch[i])
-				i += 1
+			var pendingLen = cur.pending.Len() - cur.pendingHead
+			if pendingLen < 0 {
+				pendingLen = 0
 			}
-			i = 0
-			for i < cur.pending.Len() {
-				merged.Push(cur.pending[i])
-				i += 1
+			let total = batch.Len() + pendingLen
+			let keep = if total > cur.maxQueueSize { cur.maxQueueSize } else { total }
+			if total > cur.maxQueueSize {
+				cur.droppedCount += total - cur.maxQueueSize
 			}
-			if merged.Len() > cur.maxQueueSize {
-				let excess = merged.Len() - cur.maxQueueSize
-				cur.droppedCount += excess
-				let trimmed: List[SpanData] = []
-				var k = 0
-				for k < cur.maxQueueSize {
-					trimmed.Push(merged[k])
-					k += 1
-				}
-				cur.pending = trimmed
-			} else {
-				cur.pending = merged
+			let merged: List[SpanData] = List[SpanData].WithCapacity(keep)
+			let batchKeep = if batch.Len() < keep { batch.Len() } else { keep }
+			if batchKeep > 0 {
+				merged.AppendSlice(batch[0..batchKeep])
 			}
+			let pendingKeep = keep - batchKeep
+			if pendingKeep > 0 {
+				let pStart = cur.pendingHead
+				merged.AppendSlice(cur.pending[pStart..pStart + pendingKeep])
+			}
+			cur.pending = merged
+			cur.pendingHead = 0
 			*st = cur
 		})
 	}
@@ -682,8 +695,10 @@ def TracerProvider {
 		self.mu.With((st) => {
 			var cur = *st
 			cur.shutdown = true
-			cur.droppedCount += cur.pending.Len()
+			let queued = cur.pending.Len() - cur.pendingHead
+			cur.droppedCount += if queued > 0 { queued } else { 0 }
 			cur.pending = []
+			cur.pendingHead = 0
 			*st = cur
 		})
 	}
@@ -720,14 +735,14 @@ pub struct Span {
 }
 
 fun SnapshotLocked(st: SpanInner) -> SpanData {
-	let eventsCopy: List[SpanEvent] = []
+	let eventsCopy: List[SpanEvent] = List[SpanEvent].WithCapacity(st.events.Len())
 	var ei = 0
 	for ei < st.events.Len() {
 		let ev = st.events[ei]
 		eventsCopy.Push(SpanEvent.New(ev.name, ev.timeUnixNanos, ev.attributes))
 		ei += 1
 	}
-	let linksCopy: List[SpanLink] = []
+	let linksCopy: List[SpanLink] = List[SpanLink].WithCapacity(st.links.Len())
 	var li = 0
 	for li < st.links.Len() {
 		let ln = st.links[li]
@@ -956,7 +971,7 @@ def Tracer {
 		}
 		let startNs = if opts.startTimeUnixNanos > 0 { opts.startTimeUnixNanos } else { NowUnixNanos() }
 		let emptyEvents: List[SpanEvent] = []
-		let attrs: List[Attribute] = []
+		let attrs: List[Attribute] = List[Attribute].WithCapacity(if sampled { opts.attributes.Len() } else { 0 })
 		if sampled {
 			var i = 0
 			for i < opts.attributes.Len() {
@@ -964,7 +979,7 @@ def Tracer {
 				i += 1
 			}
 		}
-		let links: List[SpanLink] = []
+		let links: List[SpanLink] = List[SpanLink].WithCapacity(if sampled { opts.links.Len() } else { 0 })
 		if sampled {
 			var j = 0
 			for j < opts.links.Len() {

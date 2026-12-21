@@ -15,7 +15,7 @@ fun IsMetricInf(v: F64) -> Bool {
 }
 
 fun SanitizeBounds(bounds: List[F64]) -> List[F64] {
-	let filtered: List[F64] = []
+	let filtered: List[F64] = List[F64].WithCapacity(bounds.Len())
 	var i = 0
 	for i < bounds.Len() {
 		let b = bounds[i]
@@ -37,7 +37,7 @@ fun SanitizeBounds(bounds: List[F64]) -> List[F64] {
 		k += 1
 	}
 	// Deduplicate
-	let dedup: List[F64] = []
+	let dedup: List[F64] = List[F64].WithCapacity(filtered.Len())
 	var m = 0
 	for m < filtered.Len() {
 		if dedup.Len() == 0 || filtered[m] > dedup[dedup.Len() - 1] {
@@ -49,21 +49,17 @@ fun SanitizeBounds(bounds: List[F64]) -> List[F64] {
 }
 
 fun CloneF64Slice(src: List[F64]) -> List[F64] {
-	let out: List[F64] = []
-	var i = 0
-	for i < src.Len() {
-		out.Push(src[i])
-		i += 1
+	let out: List[F64] = List[F64].WithCapacity(src.Len())
+	if src.Len() > 0 {
+		out.AppendSlice(src[0..src.Len()])
 	}
 	out
 }
 
 fun CloneI64Slice(src: List[I64]) -> List[I64] {
-	let out: List[I64] = []
-	var i = 0
-	for i < src.Len() {
-		out.Push(src[i])
-		i += 1
+	let out: List[I64] = List[I64].WithCapacity(src.Len())
+	if src.Len() > 0 {
+		out.AppendSlice(src[0..src.Len()])
 	}
 	out
 }
@@ -169,7 +165,7 @@ struct StringListSlot {
 }
 
 fun CollectNumberPointsLocked(st: NumberInstrumentInner, timeUnixNanos: I64) -> List[NumberDataPoint] {
-	let pts: List[NumberDataPoint] = []
+	let pts: List[NumberDataPoint] = List[NumberDataPoint].WithCapacity(st.series.Len())
 	var i = 0
 	for i < st.series.Len() {
 		let s = st.series[i]
@@ -476,9 +472,9 @@ def Histogram {
 					*st = cur
 					return
 				}
-				let buckets: List[I64] = []
-				var bi = 0
 				let numBuckets = cur.bounds.Len() + 1
+				let buckets: List[I64] = List[I64].WithCapacity(numBuckets)
+				var bi = 0
 				for bi < numBuckets {
 					buckets.Push(if bi == bucketIdx { 1 } else { 0 })
 					bi += 1
@@ -521,7 +517,7 @@ def Histogram {
 			}
 		}
 		self.mu.With((st) => {
-			let pts: List[HistogramDataPoint] = []
+			let pts: List[HistogramDataPoint] = List[HistogramDataPoint].WithCapacity(st.series.Len())
 			var i = 0
 			for i < st.series.Len() {
 				let s = st.series[i]
@@ -790,11 +786,9 @@ def Meter {
 		let empty: List[String] = []
 		let out = box StringListSlot{ val: empty }
 		self.mu.With((st) => {
-			let copy: List[String] = []
-			var i = 0
-			for i < st.conflicts.Len() {
-				copy.Push(st.conflicts[i])
-				i += 1
+			let copy: List[String] = List[String].WithCapacity(st.conflicts.Len())
+			if st.conflicts.Len() > 0 {
+				copy.AppendSlice(st.conflicts[0..st.conflicts.Len()])
 			}
 			out.val = copy
 		})
@@ -817,7 +811,7 @@ def Meter {
 			val: ScopeMetrics{ scope: InstrumentationScope.New("", ""); metrics: emptyMetrics }
 		}
 		self.mu.With((st) => {
-			let collected: List[Metric] = []
+			let collected: List[Metric] = List[Metric].WithCapacity(st.instruments.Len())
 			var i = 0
 			for i < st.instruments.Len() {
 				let m = match st.instruments[i] {
@@ -938,7 +932,7 @@ def MeterProvider {
 			val: ResourceMetrics{ resource: Resource.Empty(); scopeMetrics: emptyScopes }
 		}
 		self.mu.With((st) => {
-			let scopes: List[ScopeMetrics] = []
+			let scopes: List[ScopeMetrics] = List[ScopeMetrics].WithCapacity(st.meters.Len())
 			var i = 0
 			for i < st.meters.Len() {
 				let sm = st.meters[i].Collect(timeUnixNanos)

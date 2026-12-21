@@ -469,3 +469,45 @@ fun TestP0ChunkSizeValidationAndCurlConfigPermissions(t: ^testing.Test) {
 	WipeAndRemoveCurlConfig(cfgPath)
 	t.Assert(!fs.Exists(cfgPath), "temp curl config must be removed")
 }
+
+@Test
+fun TestOptLargeBatchFlushTracesExport(t: ^testing.Test) {
+	let listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("listener failed: " + e)
+			return
+		}
+	}
+	let port = listener.Port()
+	let srv = spawn {
+		_ = http.ServeOne(listener, (req: http.Request) => {
+			if req.method != "POST" || req.path != "/v1/traces" {
+				return http.Response.New(404, "Not Found", "{\"error\":\"wrong path\"}")
+			}
+			if !req.body.Contains("\"resourceSpans\"") || !req.body.Contains("\"name\":\"big-0\"") || !req.body.Contains("\"name\":\"big-127\"") || !req.body.Contains("\"name\":\"big-255\"") {
+				return http.Response.New(400, "Bad Request", "{\"error\":\"large payload missing spans\"}")
+			}
+			http.Response.Json("{}")
+		})
+	}
+
+	let tp = TracerProvider.New(Resource.New("large-export-svc"))
+	let tr = tp.Tracer("large.export")
+	var i: I64 = 0
+	for i < 256 {
+		let sp = tr.StartSpan("big-" + I64ToString(i))
+		sp.SetAttribute(Attribute.Int("idx", i))
+		sp.End()
+		i += 1
+	}
+	t.Equal(tp.PendingCount(), 256)
+	let exporter = OtlpHttpExporter.New(OtlpExporterConfig.New("http://127.0.0.1:" + I64ToString(port)).WithTimeoutMs(5000))
+	match exporter.FlushTraces(tp) {
+		.Ok(n) => t.Equal(n, 256)
+		.Err(e) => t.Fail("large FlushTraces failed: " + e.Format())
+	}
+	t.Equal(tp.PendingCount(), 0)
+	t.Equal(tp.DroppedCount(), 0)
+	srv.Join()
+}

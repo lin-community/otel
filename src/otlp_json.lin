@@ -69,6 +69,19 @@ fun AppendJsonInt64String(sb: StringBuilder, v: I64) {
 	sb.AppendByte(b'"')
 }
 
+fun AppendJsonTraceIdHex(sb: StringBuilder, tid: TraceId) {
+	sb.AppendByte(b'"')
+	AppendHexU64(sb, tid.HighU64())
+	AppendHexU64(sb, tid.LowU64())
+	sb.AppendByte(b'"')
+}
+
+fun AppendJsonSpanIdHex(sb: StringBuilder, sid: SpanId) {
+	sb.AppendByte(b'"')
+	AppendHexU64(sb, sid.AsU64())
+	sb.AppendByte(b'"')
+}
+
 fun AppendOtlpAnyValue(sb: StringBuilder, v: AttrValue) {
 	sb.AppendByte(b'{')
 	match v {
@@ -159,16 +172,16 @@ fun AppendOtlpScope(sb: StringBuilder, scope: InstrumentationScope) {
 
 fun AppendOtlpSpan(sb: StringBuilder, sp: SpanData) {
 	sb.Append("{\"traceId\":")
-	AppendJsonStr(sb, sp.context.traceId.ToHex())
+	AppendJsonTraceIdHex(sb, sp.context.traceId)
 	sb.Append(",\"spanId\":")
-	AppendJsonStr(sb, sp.context.spanId.ToHex())
+	AppendJsonSpanIdHex(sb, sp.context.spanId)
 	if !sp.context.traceState.IsEmpty() {
 		sb.Append(",\"traceState\":")
 		AppendJsonStr(sb, sp.context.traceState.Format())
 	}
 	if sp.parentSpanId.IsValid() {
 		sb.Append(",\"parentSpanId\":")
-		AppendJsonStr(sb, sp.parentSpanId.ToHex())
+		AppendJsonSpanIdHex(sb, sp.parentSpanId)
 	}
 	if sp.context.traceFlags.bits != 0 as U8 {
 		sb.Append(",\"flags\":")
@@ -216,9 +229,9 @@ fun AppendOtlpSpan(sb: StringBuilder, sp: SpanData) {
 			}
 			let ln = sp.links[li]
 			sb.Append("{\"traceId\":")
-			AppendJsonStr(sb, ln.context.traceId.ToHex())
+			AppendJsonTraceIdHex(sb, ln.context.traceId)
 			sb.Append(",\"spanId\":")
-			AppendJsonStr(sb, ln.context.spanId.ToHex())
+			AppendJsonSpanIdHex(sb, ln.context.spanId)
 			if !ln.context.traceState.IsEmpty() {
 				sb.Append(",\"traceState\":")
 				AppendJsonStr(sb, ln.context.traceState.Format())
@@ -268,8 +281,9 @@ struct ResourceSpanGroup {
 /// Encodes a batch of `SpanData` into an OTLP/HTTP JSON v1.3 `ExportTraceServiceRequest` payload
 /// (`{"resourceSpans":[{"resource":...,"scopeSpans":[{"scope":...,"spans":[...]}]}]}`).
 pub fun EncodeTracesJson(spans: List[SpanData]) -> String {
-	let groups: List[ResourceSpanGroup] = []
+	let groups: List[ResourceSpanGroup] = List[ResourceSpanGroup].WithCapacity(if spans.Len() > 0 { 1 } else { 0 })
 	let resIdx: Map[String, I64] = [:]
+	let scopeIdxByRes: Map[String, Map[String, I64]] = [:]
 
 	var i = 0
 	for i < spans.Len() {
@@ -278,25 +292,33 @@ pub fun EncodeTracesJson(spans: List[SpanData]) -> String {
 		let sKey = sp.scope.CanonicalKey()
 		if let .Some(ri) = resIdx.Get(rKey) {
 			var rg = groups[ri]
-			var foundScope = false
-			var si = 0
-			for si < rg.scopes.Len() {
-				if rg.scopes[si].key == sKey {
-					rg.scopes[si].spans.Push(sp)
-					foundScope = true
-					break
-				}
-				si += 1
+			var scopeIdx: Map[String, I64] = [:]
+			if let .Some(sm) = scopeIdxByRes.Get(rKey) {
+				scopeIdx = sm
 			}
-			if !foundScope {
-				rg.scopes.Push(ScopeSpanGroup{ key: sKey; scope: sp.scope; spans: [sp] })
+			if let .Some(si) = scopeIdx.Get(sKey) {
+				rg.scopes[si].spans.Push(sp)
+			} else {
+				let si = rg.scopes.Len()
+				let groupSpans: List[SpanData] = List[SpanData].WithCapacity(4)
+				groupSpans.Push(sp)
+				rg.scopes.Push(ScopeSpanGroup{ key: sKey; scope: sp.scope; spans: groupSpans })
+				scopeIdx.Set(sKey, si)
+				scopeIdxByRes.Set(rKey, scopeIdx)
 			}
 			groups.Set(ri, rg)
 		} else {
 			let ri = groups.Len()
 			resIdx.Set(rKey, ri)
-			let sg = ScopeSpanGroup{ key: sKey; scope: sp.scope; spans: [sp] }
-			groups.Push(ResourceSpanGroup{ key: rKey; resource: sp.resource; scopes: [sg] })
+			let groupSpans: List[SpanData] = List[SpanData].WithCapacity(4)
+			groupSpans.Push(sp)
+			let sg = ScopeSpanGroup{ key: sKey; scope: sp.scope; spans: groupSpans }
+			let scopes: List[ScopeSpanGroup] = List[ScopeSpanGroup].WithCapacity(1)
+			scopes.Push(sg)
+			let scopeIdx: Map[String, I64] = [:]
+			scopeIdx.Set(sKey, 0)
+			scopeIdxByRes.Set(rKey, scopeIdx)
+			groups.Push(ResourceSpanGroup{ key: rKey; resource: sp.resource; scopes: scopes })
 		}
 		i += 1
 	}

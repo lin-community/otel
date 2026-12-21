@@ -52,3 +52,62 @@ fun BenchEncodeTracesJsonSmallBatch(b: ^testing.Bench) {
 		b.Keep(json.Len())
 	})
 }
+
+fun BenchMakeQueueSpans(count: I64) -> List[SpanData] {
+	let tid = match TraceId.FromHex("4bf92f3577b34da6a3ce929d0e0e4736") {
+		.Ok(v) => v
+		.Err(_) => TraceId.Zero()
+	}
+	let sid = match SpanId.FromHex("00f067aa0ba902b7") {
+		.Ok(v) => v
+		.Err(_) => SpanId.Zero()
+	}
+	let res = Resource.New("bench-queue-svc")
+	let scope = InstrumentationScope.New("bench.queue", "0.1.0")
+	let out: List[SpanData] = List[SpanData].WithCapacity(if count > 0 { count } else { 0 })
+	var i = 0
+	for i < count {
+		out.Push(SpanData{
+			context: SpanContext.New(tid, sid, TraceFlags.Sampled(), TraceState.Empty(), false)
+			parentSpanId: SpanId.Zero()
+			name: "op-" + I64ToString(i)
+			kind: SpanKind.Internal
+			startTimeUnixNanos: 1710000000000000000
+			endTimeUnixNanos: 1710000000050000000
+			attributes: []
+			events: []
+			links: []
+			status: SpanStatus.Unset
+			resource: res
+			scope: scope
+		})
+		i += 1
+	}
+	out
+}
+
+@Bench
+fun BenchBatchQueueDrainLarge(b: ^testing.Bench) {
+	let res = Resource.New("bench-queue-svc")
+	let spans = BenchMakeQueueSpans(2048)
+	b.Iter(() => {
+		let tp = TracerProvider.New(res).WithMaxBatchSize(64).WithMaxQueueSize(4096)
+		tp.RequeueBatch(spans)
+		var drained: I64 = 0
+		for {
+			let batch = tp.DrainBatch(64)
+			if batch.Len() == 0 { break }
+			drained += batch.Len()
+		}
+		b.Keep(drained)
+	})
+}
+
+@Bench
+fun BenchEncodeTracesJsonLargeBatch(b: ^testing.Bench) {
+	let spans = BenchMakeQueueSpans(256)
+	b.Iter(() => {
+		let json = EncodeTracesJson(spans)
+		b.Keep(json.Len())
+	})
+}

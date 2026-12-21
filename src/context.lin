@@ -104,7 +104,7 @@ pub fun SecureRandomBytesWith(count: I64, provider: () -> List[U8] ! String) -> 
 	}
 	gRandomFallbackCount.Set(gRandomFallbackCount.Get() + 1)
 	var rng = rand.Rng.New()
-	let out: List[U8] = []
+	let out: List[U8] = List[U8].WithCapacity(if count > 0 { count } else { 0 })
 	var i = 0
 	for i < count {
 		out.Push((rng.NextU64() & 0xFF as U64) as U8)
@@ -244,7 +244,7 @@ def TraceId {
 	/// Returns the 16 big-endian bytes of this `TraceId`.
 
 	pub fun ToBytes(self) -> List[U8] {
-		let out: List[U8] = []
+		let out: List[U8] = List[U8].WithCapacity(16)
 		AppendU64BEBytes(out, self.hi)
 		AppendU64BEBytes(out, self.lo)
 		out
@@ -337,7 +337,7 @@ def SpanId {
 	/// Returns the 8 big-endian bytes of this `SpanId`.
 
 	pub fun ToBytes(self) -> List[U8] {
-		let out: List[U8] = []
+		let out: List[U8] = List[U8].WithCapacity(8)
 		AppendU64BEBytes(out, self.val)
 		out
 	}
@@ -520,7 +520,7 @@ def TraceState {
 	/// Parses a W3C `tracestate` HTTP header value with strict key, value, duplicate, and size validation.
 
 	pub fun Parse(header: String) -> TraceState ! String {
-		let entries: List[TraceStateEntry] = []
+		let entries: List[TraceStateEntry] = List[TraceStateEntry].WithCapacity(if header.Len() / 8 < MAX_TRACESTATE_ENTRIES { header.Len() / 8 } else { MAX_TRACESTATE_ENTRIES })
 		let seen: Map[String, Bool] = [:]
 		let n = header.Len()
 		var start = 0
@@ -576,11 +576,9 @@ def TraceState {
 	/// Returns a copy of the ordered `TraceStateEntry` list.
 
 	pub fun Entries(self) -> List[TraceStateEntry] {
-		let out: List[TraceStateEntry] = []
-		var i = 0
-		for i < self.entries.Len() {
-			out.Push(self.entries[i])
-			i += 1
+		let out: List[TraceStateEntry] = List[TraceStateEntry].WithCapacity(self.entries.Len())
+		if self.entries.Len() > 0 {
+			out.AppendSlice(self.entries[0..self.entries.Len()])
 		}
 		out
 	}
@@ -605,7 +603,7 @@ def TraceState {
 		if !ValidateTraceStateValue(value) {
 			return .Err("otel: invalid tracestate value for key: " + key)
 		}
-		let next: List[TraceStateEntry] = []
+		let next: List[TraceStateEntry] = List[TraceStateEntry].WithCapacity(if self.entries.Len() + 1 < MAX_TRACESTATE_ENTRIES { self.entries.Len() + 1 } else { MAX_TRACESTATE_ENTRIES })
 		next.Push(TraceStateEntry{ key: key; value: value })
 		var i = 0
 		for i < self.entries.Len() && next.Len() < MAX_TRACESTATE_ENTRIES {
@@ -621,7 +619,7 @@ def TraceState {
 	/// Returns a new `TraceState` with `key` removed (if present).
 
 	pub fun Delete(self, key: String) -> TraceState {
-		let next: List[TraceStateEntry] = []
+		let next: List[TraceStateEntry] = List[TraceStateEntry].WithCapacity(self.entries.Len())
 		var i = 0
 		for i < self.entries.Len() {
 			let e = self.entries[i]
