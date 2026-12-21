@@ -187,6 +187,41 @@ fun RawReadRequest(stream: net.TcpStream) -> String {
 	*buf
 }
 
+fun RawReadRequestWithBody(stream: net.TcpStream) -> String {
+	let buf = box ""
+	var headEnd: I64 = -1
+	for headEnd < 0 {
+		match stream.Recv(4096) {
+			.Ok(chunk) => {
+				if chunk.Len() == 0 { break }
+				*buf = *buf + chunk
+				headEnd = buf.IndexOf("\r\n\r\n")
+			}
+			.Err(_) => break
+		}
+	}
+	if headEnd < 0 { return *buf }
+	let head = buf.Slice(0, headEnd)
+	let need = TestHeaderContentLength(head)
+	let bodyStart = headEnd + 4
+	for buf.Len() < bodyStart + need {
+		match stream.Recv(4096) {
+			.Ok(chunk) => {
+				if chunk.Len() == 0 { break }
+				*buf = *buf + chunk
+			}
+			.Err(_) => break
+		}
+	}
+	*buf
+}
+
+fun TestRequestBody(raw: String) -> String {
+	let sep = raw.IndexOf("\r\n\r\n")
+	if sep < 0 { return "" }
+	raw.Slice(sep + 4, raw.Len())
+}
+
 @Test
 fun TestP0HttpTruncatedInvalidContentLengthChunkedAndInvalidJson(t: ^testing.Test) {
 	let cases: List[String] = ["truncated_cl", "bad_cl", "truncated_chunked", "invalid_json", "bad_chunk_crlf", "huge_chunk"]
@@ -606,9 +641,10 @@ fun TestRedirectCrossOriginStripsAuthCookieHost(t: ^testing.Test) {
 		let raw = RawReadRequest(srv)
 		let line = TestFirstLine(raw)
 		let auth = TestHeaderValue(raw, "Authorization")
+		let proxyAuth = TestHeaderValue(raw, "Proxy-Authorization")
 		let cookie = TestHeaderValue(raw, "Cookie")
 		let host = TestHeaderValue(raw, "Host")
-		let ok = line.StartsWith("POST /start HTTP/1.1") && auth == "Bearer cross-secret" && cookie == "sid=topsecret" && host == "first.example"
+		let ok = line.StartsWith("POST /start HTTP/1.1") && auth == "Bearer cross-secret" && proxyAuth == "Basic proxysupersecret" && cookie == "sid=topsecret" && host == "first.example"
 		let resp = "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:" + I64ToString(portB) + "/final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
 		_ = srv.Send(resp)
 		srv.Close()
@@ -622,11 +658,12 @@ fun TestRedirectCrossOriginStripsAuthCookieHost(t: ^testing.Test) {
 		let raw = RawReadRequest(srv)
 		let line = TestFirstLine(raw)
 		let auth = TestHeaderValue(raw, "Authorization")
+		let proxyAuth = TestHeaderValue(raw, "Proxy-Authorization")
 		let cookie = TestHeaderValue(raw, "Cookie")
 		let host = TestHeaderValue(raw, "Host")
 		let tenant = TestHeaderValue(raw, "X-Tenant")
 		let ct = TestHeaderValue(raw, "Content-Type")
-		let ok = line.StartsWith("POST /final HTTP/1.1") && auth == "" && cookie == "" && host == "127.0.0.1:" + I64ToString(portB) && tenant == "lin" && ct == "application/json"
+		let ok = line.StartsWith("POST /final HTTP/1.1") && auth == "" && proxyAuth == "" && cookie == "" && host == "127.0.0.1:" + I64ToString(portB) && tenant == "lin" && ct == "application/json"
 		let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
 		_ = srv.Send(resp)
 		srv.Close()
@@ -637,7 +674,7 @@ fun TestRedirectCrossOriginStripsAuthCookieHost(t: ^testing.Test) {
 	let tr = tp.Tracer("redirect.test")
 	let sp = tr.StartSpan("cross-origin")
 	sp.End()
-	let cfg = OtlpExporterConfig.New("http://127.0.0.1:" + I64ToString(portA)).WithTracesPath("/start").WithBearerToken("cross-secret").WithHeader("Cookie", "sid=topsecret").WithHeader("Host", "first.example").WithHeader("X-Tenant", "lin").WithTimeoutMs(3000)
+	let cfg = OtlpExporterConfig.New("http://127.0.0.1:" + I64ToString(portA)).WithTracesPath("/start").WithBearerToken("cross-secret").WithHeader("Proxy-Authorization", "Basic proxysupersecret").WithHeader("Cookie", "sid=topsecret").WithHeader("Host", "first.example").WithHeader("X-Tenant", "lin").WithTimeoutMs(3000)
 	let exporter = OtlpHttpExporter.New(cfg)
 	var failure = ""
 	match exporter.FlushTraces(tp) {
@@ -906,6 +943,240 @@ fun TestOversizedResponseHeaderAndBodyRejected(t: ^testing.Test) {
 			.Err(e) => {
 				t.Assert(e.kind == OtlpErrorKind.Parse, "expected Parse for " + mode + ", got " + e.kind.ToString() + ": " + e.message)
 				t.Assert(e.message.Contains("exceed") || e.message.Contains("limit"), "expected limit message for " + mode + ": " + e.message)
+			}
+		}
+		_ = <-doneCh ?? ""
+		mi += 1
+	}
+}
+
+@Test
+fun TestOtlpExporterConfigRootCaPemDefaultAndBuilders(t: ^testing.Test) {
+	// Struct literal may omit rootCaPem and default it to empty (system root store).
+	let hdrs: Map[String, String] = [:]
+	hdrs.Set("X-Tenant", "lin")
+	let literal = OtlpExporterConfig{
+		endpoint: "http://127.0.0.1:4318"
+		tracesPath: "/v1/traces"
+		metricsPath: "/v1/metrics"
+		headers: hdrs
+		timeoutMs: 7000
+	}
+	t.Equal(literal.rootCaPem, "")
+	t.Equal(literal.endpoint, "http://127.0.0.1:4318")
+	t.Equal(literal.timeoutMs, 7000)
+	t.Equal(literal.headers.GetOr("X-Tenant", ""), "lin")
+	let withRoot = literal.WithRootCaPem("-----ROOT-----")
+	t.Equal(withRoot.rootCaPem, "-----ROOT-----")
+	t.Equal(withRoot.endpoint, literal.endpoint)
+	t.Equal(withRoot.timeoutMs, 7000)
+	t.Equal(withRoot.headers.GetOr("X-Tenant", ""), "lin")
+	let withCa = literal.WithCaPem("-----CA-----")
+	t.Equal(withCa.rootCaPem, "-----CA-----")
+	t.Equal(withCa.endpoint, literal.endpoint)
+	t.Equal(withCa.headers.GetOr("X-Tenant", ""), "lin")
+	let explicit = OtlpExporterConfig{
+		endpoint: literal.endpoint
+		tracesPath: literal.tracesPath
+		metricsPath: literal.metricsPath
+		headers: hdrs
+		timeoutMs: literal.timeoutMs
+		rootCaPem: "-----EXPLICIT-----"
+	}
+	t.Equal(explicit.rootCaPem, "-----EXPLICIT-----")
+	t.Equal(OtlpExporterConfig.New("http://127.0.0.1:4318").rootCaPem, "")
+}
+
+@Test
+fun TestOtlpStripSensitiveHeadersProxyAuthorizationCaseInsensitive(t: ^testing.Test) {
+	let hdrs: Map[String, String] = [:]
+	hdrs.Set("Authorization", "Bearer a")
+	hdrs.Set("proxy-authorization", "Basic b")
+	hdrs.Set("Proxy-Authorization", "Basic c")
+	hdrs.Set("PrOxY-aUtHoRiZaTiOn", "Basic d")
+	hdrs.Set(" Proxy-Authorization ", "Basic e")
+	hdrs.Set("Cookie", "sid=1")
+	hdrs.Set("Host", "example")
+	hdrs.Set("X-Tenant", "lin")
+	hdrs.Set("Content-Type", "application/json")
+	let out = OtlpStripSensitiveHeaders(hdrs)
+	t.Equal(out.Len(), 2)
+	t.Equal(out.GetOr("X-Tenant", ""), "lin")
+	t.Equal(out.GetOr("Content-Type", ""), "application/json")
+}
+
+@Test
+fun TestRedirectNonFollowableStatusesReturnHttpStatusWithoutSecondRequest(t: ^testing.Test) {
+	let codes: List[I64] = [300, 303, 304, 305]
+	let reasons: List[String] = ["Multiple Choices", "See Other", "Not Modified", "Use Proxy"]
+	var ci: I64 = 0
+	for ci < codes.Len() {
+		let code = codes[ci]
+		let reason = reasons[ci]
+		let listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+			.Ok(l) => l
+			.Err(e) => {
+				t.Fail("listener failed: " + e)
+				return
+			}
+		}
+		let port = listener.Port()
+		let doneCh = Channel[String].New(1)
+		_ = spawn {
+			var srv = match listener.Accept() {
+				.Ok(s) => s
+				.Err(e) => {
+					_ = doneCh <- "accept failed: " + e
+					return
+				}
+			}
+			var l = listener
+			l.Close()
+			_ = RawReadRequest(srv)
+			let resp = "HTTP/1.1 " + I64ToString(code) + " " + reason + "\r\nLocation: /should-not-follow\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+			_ = srv.Send(resp)
+			srv.Close()
+			_ = doneCh <- "ok"
+		}
+		let tp = TracerProvider.New(Resource.New("redirect-status"))
+		let tr = tp.Tracer("redirect.test")
+		let sp = tr.StartSpan("status")
+		sp.End()
+		let exporter = OtlpHttpExporter.New(OtlpExporterConfig.New("http://127.0.0.1:" + I64ToString(port)).WithTracesPath("/start").WithTimeoutMs(3000))
+		match exporter.FlushTraces(tp) {
+			.Ok(_) => t.Fail("expected non-success HttpStatus for " + I64ToString(code))
+			.Err(e) => {
+				t.Assert(e.kind == OtlpErrorKind.HttpStatus, "expected HttpStatus for " + I64ToString(code) + ", got " + e.kind.ToString() + ": " + e.message)
+				t.Equal(e.status, code)
+				t.Assert(!e.IsRetryable(), "3xx status must not be retryable")
+			}
+		}
+		_ = <-doneCh ?? ""
+		ci += 1
+	}
+}
+
+@Test
+fun TestRedirect307And308PreservePostMethodAndBody(t: ^testing.Test) {
+	let statuses: List[I64] = [307, 308]
+	var si: I64 = 0
+	for si < statuses.Len() {
+		let code = statuses[si]
+		var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+			.Ok(l) => l
+			.Err(e) => {
+				t.Fail("listener failed: " + e)
+				return
+			}
+		}
+		let port = listener.Port()
+		let srvTask = spawn {
+			var srv1 = match listener.Accept() {
+				.Ok(s) => s
+				.Err(_) => return false
+			}
+			let raw1 = RawReadRequestWithBody(srv1)
+			let line1 = TestFirstLine(raw1)
+			let body1 = TestRequestBody(raw1)
+			let ct1 = TestHeaderValue(raw1, "Content-Type")
+			let auth1 = TestHeaderValue(raw1, "Authorization")
+			let ok1 = line1.StartsWith("POST /start HTTP/1.1") && body1.Contains("\"preserve-span\"") && ct1 == "application/json" && auth1 == "Bearer keep-secret"
+			let resp1 = "HTTP/1.1 " + I64ToString(code) + " Redirect\r\nLocation: /final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+			_ = srv1.Send(resp1)
+			srv1.Close()
+			if !ok1 { return false }
+			var srv2 = match listener.Accept() {
+				.Ok(s) => s
+				.Err(_) => return false
+			}
+			let raw2 = RawReadRequestWithBody(srv2)
+			let line2 = TestFirstLine(raw2)
+			let body2 = TestRequestBody(raw2)
+			let ct2 = TestHeaderValue(raw2, "Content-Type")
+			let auth2 = TestHeaderValue(raw2, "Authorization")
+			let ok2 = line2.StartsWith("POST /final HTTP/1.1") && body2.Contains("\"preserve-span\"") && body2 == body1 && ct2 == "application/json" && auth2 == "Bearer keep-secret"
+			let resp2 = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
+			_ = srv2.Send(resp2)
+			srv2.Close()
+			ok2
+		}
+		let tp = TracerProvider.New(Resource.New("redirect-preserve"))
+		let tr = tp.Tracer("redirect.test")
+		let sp = tr.StartSpan("preserve-span")
+		sp.SetStatus(SpanStatus.Ok)
+		sp.End()
+		let cfg = OtlpExporterConfig.New("http://127.0.0.1:" + I64ToString(port)).WithTracesPath("/start").WithBearerToken("keep-secret").WithTimeoutMs(3000)
+		let exporter = OtlpHttpExporter.New(cfg)
+		var failure = ""
+		match exporter.FlushTraces(tp) {
+			.Ok(n) => t.Equal(n, 1)
+			.Err(e) => {
+				failure = "redirect " + I64ToString(code) + " failed: " + e.Format()
+			}
+		}
+		listener.Close()
+		let ok = srvTask.Join()
+		if failure.Len() > 0 {
+			t.Fail(failure)
+			return
+		}
+		t.Assert(ok, "redirect " + I64ToString(code) + " did not preserve POST method/body or same-origin headers")
+		si += 1
+	}
+}
+
+@Test
+fun TestPlainHttpHeaderEndCheckedBeforeSizeLimit(t: ^testing.Test) {
+	let modes: List[String] = ["incomplete_near", "incomplete_over", "complete_over"]
+	var mi: I64 = 0
+	for mi < modes.Len() {
+		let mode = modes[mi]
+		let listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+			.Ok(l) => l
+			.Err(e) => {
+				t.Fail("listener failed: " + e)
+				return
+			}
+		}
+		let port = listener.Port()
+		let doneCh = Channel[String].New(1)
+		_ = spawn {
+			var srv = match listener.Accept() {
+				.Ok(s) => s
+				.Err(e) => {
+					_ = doneCh <- "accept failed: " + e
+					return
+				}
+			}
+			_ = RawReadRequest(srv)
+			let resp = if mode == "incomplete_near" {
+				"HTTP/1.1 200 OK\r\nX-Big: " + "A".Repeat(60000)
+			} else if mode == "incomplete_over" {
+				"HTTP/1.1 200 OK\r\nX-Big: " + "A".Repeat(70000)
+			} else {
+				"HTTP/1.1 200 OK\r\nX-Big: " + "A".Repeat(70000) + "\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
+			}
+			_ = srv.Send(resp)
+			srv.Close()
+			var l = listener
+			l.Close()
+			_ = doneCh <- "ok"
+		}
+		let tp = TracerProvider.New(Resource.New("header-order"))
+		let tr = tp.Tracer("header.order")
+		let sp = tr.StartSpan("op")
+		sp.End()
+		let exporter = OtlpHttpExporter.New(OtlpExporterConfig.New("http://127.0.0.1:" + I64ToString(port)).WithTimeoutMs(3000))
+		match exporter.FlushTraces(tp) {
+			.Ok(_) => t.Fail("expected error for " + mode)
+			.Err(e) => {
+				if mode == "incomplete_near" {
+					t.Assert(e.kind == OtlpErrorKind.Transport, "expected Transport for incomplete near-limit header, got " + e.kind.ToString() + ": " + e.message)
+					t.Assert(e.message.Contains("before HTTP headers completed"), "expected incomplete header error, got: " + e.message)
+				} else {
+					t.Assert(e.kind == OtlpErrorKind.Parse, "expected Parse for " + mode + ", got " + e.kind.ToString() + ": " + e.message)
+					t.Assert(e.message.Contains("64 KiB"), "expected 64 KiB limit error for " + mode + ": " + e.message)
+				}
 			}
 		}
 		_ = <-doneCh ?? ""

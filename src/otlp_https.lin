@@ -91,8 +91,8 @@ fun ExecuteOtlpHttps(req: OtlpHttpRequest, u: http.ParsedUrl, rootCaPem: String)
 	}
 	let leftover = raw.Slice(hdrEnd + 4, raw.Len())
 
-	// Redirect responses are followed without reading their bodies (bounded zero-byte discard).
-	if resp.status >= 300 && resp.status < 400 && OtlpGetHeaderCI(resp.headers, "Location") != .None {
+	// Followable redirect responses are returned without reading their bodies (bounded zero-byte discard).
+	if OtlpShouldFollowRedirect(resp.status) && OtlpGetHeaderCI(resp.headers, "Location") != .None {
 		resp.body = ""
 		return .Ok(resp)
 	}

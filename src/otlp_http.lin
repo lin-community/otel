@@ -97,7 +97,7 @@ pub struct OtlpExporterConfig {
 	pub metricsPath: String
 	pub headers: Map[String, String]
 	pub timeoutMs: I64
-	pub rootCaPem: String
+	pub rootCaPem: String = ""
 }
 
 /// Successful HTTP 2xx OTLP export outcome, including optional OTLP `partialSuccess` details.

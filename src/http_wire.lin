@@ -339,13 +339,13 @@ fun ExecuteOtlpPlainHttp(req: OtlpHttpRequest, u: http.ParsedUrl) -> http.Respon
 			return .Err(OtlpError.Transport("connection closed before HTTP headers completed"))
 		}
 		raw = raw + chunk
-		if raw.Len() > MAX_OTLP_RESPONSE_HEADER_BYTES {
+		if OtlpFindHeaderEnd(raw) < 0 && raw.Len() > MAX_OTLP_RESPONSE_HEADER_BYTES {
 			return .Err(OtlpError.Parse("HTTP response headers exceed 64 KiB"))
 		}
 	}
 
-	// Redirect responses are followed without reading their bodies (bounded zero-byte discard).
-	if resp.status >= 300 && resp.status < 400 && OtlpGetHeaderCI(resp.headers, "Location") != .None {
+	// Followable redirect responses are returned without reading their bodies (bounded zero-byte discard).
+	if OtlpShouldFollowRedirect(resp.status) && OtlpGetHeaderCI(resp.headers, "Location") != .None {
 		resp.body = ""
 		return .Ok(resp)
 	}

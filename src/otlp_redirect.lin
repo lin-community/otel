@@ -1,8 +1,10 @@
 //! OTLP/HTTP URL parsing, redirect resolution, and cross-origin credential stripping.
 //!
-//! Redirects are followed only for `http`/`https`, at most `MAX_OTLP_REDIRECTS` hops, with loop
-//! detection. Any change of scheme, host, or effective port is treated as cross-origin and drops
-//! `Authorization`, `Cookie`, and `Host` before the next request.
+//! Redirects are followed only for `http`/`https` and statuses `301`, `302`, `307`, `308`, at
+//! most `MAX_OTLP_REDIRECTS` hops, with loop detection. `300`, `303`, `304`, `305`, and other 3xx
+//! statuses are not followed and surface as non-success errors (so `303` never replays a POST
+//! body as GET). Any change of scheme, host, or effective port is treated as cross-origin and
+//! drops `Authorization`, `Proxy-Authorization`, `Cookie`, and `Host` before the next request.
 
 @file:When(BuildTarget.HAS_NET)
 
@@ -124,11 +126,19 @@ fun OtlpListContainsString(xs: List[String], target: String) -> Bool {
 fun OtlpStripSensitiveHeaders(hdrs: Map[String, String]) -> Map[String, String] {
 	let out: Map[String, String] = [:]
 	for k, v in hdrs {
-		let lk = k.ToLower()
-		if lk == "authorization" || lk == "cookie" || lk == "host" { continue }
+		let lk = k.Trim().ToLower()
+		if lk == "authorization" || lk == "proxy-authorization" || lk == "cookie" || lk == "host" {
+			continue
+		}
 		out.Set(k, v)
 	}
 	out
+}
+
+/// Returns `true` only for redirect statuses that preserve the POST request and body.
+/// `303 See Other` is deliberately excluded so an OTLP POST body is never replayed to a GET target.
+fun OtlpShouldFollowRedirect(status: I64) -> Bool {
+	status == 301 || status == 302 || status == 307 || status == 308
 }
 
 fun OtlpRedirectSchemePrefix(s: String) -> String {
@@ -248,7 +258,7 @@ fun ExecuteOtlpHttpWithRedirects(req: OtlpHttpRequest, rootCaPem: String) -> htt
 			timeoutMs: req.timeoutMs
 		}
 		let resp = if parsed.scheme == "https" { try ExecuteOtlpHttps(curReq, parsed, rootCaPem) } else { try ExecuteOtlpPlainHttp(curReq, parsed) }
-		if resp.status >= 300 && resp.status < 400 {
+		if OtlpShouldFollowRedirect(resp.status) {
 			if let .Some(location) = OtlpGetHeaderCI(resp.headers, "Location") {
 				if redirects >= MAX_OTLP_REDIRECTS {
 					return .Err(OtlpError.Parse("redirect: maximum redirects exceeded (" + I64ToString(MAX_OTLP_REDIRECTS) + ")"))
