@@ -1,10 +1,10 @@
 # otel
 
-Pure-Lin, zero-dependency OpenTelemetry SDK (W3C Trace Context, Tracing, Metrics) and OTLP/HTTP JSON v1.3 exporter for the [Lin](https://github.com/linlang-dev/lin) programming language.
+Pure-Lin OpenTelemetry SDK (W3C Trace Context, Tracing, Metrics) and OTLP/HTTP JSON v1.3 exporter for the [Lin](https://github.com/linlang-dev/lin) programming language.
 
 ## Features
 
-- **100% Pure Lin (`[pure]`), Zero External Dependencies**: No `std.ffi`, `@Extern`, or `@Link` anywhere in the package. Core W3C Trace Context, Tracing SDK, Metrics SDK, and OTLP/HTTP JSON v1.3 encoders are target-independent.
+- **100% Pure Lin (`[pure]`)**: No `std.ffi`, `@Extern`, or `@Link` anywhere in the package (only the pure-Lin `lin-community/tls` dependency for HTTPS). Core W3C Trace Context, Tracing SDK, Metrics SDK, and OTLP/HTTP JSON v1.3 encoders are target-independent.
 - **W3C Trace Context Level 1 (`traceparent` & `tracestate`)**:
   - `TraceId` (16-byte / 32-char lowercase hex, rejects all-zero, CSPRNG via `std.rand`)
   - `SpanId` (8-byte / 16-char lowercase hex, rejects all-zero, CSPRNG via `std.rand`)
@@ -25,7 +25,8 @@ Pure-Lin, zero-dependency OpenTelemetry SDK (W3C Trace Context, Tracing, Metrics
   - `Meter`, `MeterProvider`, and `CollectMetrics()` with order-independent canonical attribute series keys
 - **OTLP/HTTP JSON v1.3 Exporter (`@file:When(BuildTarget.HAS_NET)`)**:
   - Spec-compliant Protobuf-JSON encoding for `/v1/traces` (`ExportTraceServiceRequest`) and `/v1/metrics` (`ExportMetricsServiceRequest`), including uint64 nanosecond timestamps as JSON strings, lowercase hex `traceId`/`spanId`, and typed `anyValue`
-  - Native `std.net` HTTP/1.1 POST transport for `http://` endpoints and system `curl` via `std.process.Command` (zero shell interpolation) for `https://` endpoints
+  - Native `std.net` HTTP/1.1 POST transport for `http://` endpoints and pure-Lin TLS 1.3 (`lin-community/tls`) HTTP/1.1 transport for `https://` endpoints with system root CAs or `OtlpExporterConfig.WithRootCaPem()` / `WithCaPem()`
+  - Bounded 3xx redirect following (max 5 hops, loop detection) with cross-origin stripping of `Authorization`, `Cookie`, and `Host`
   - Custom headers (`Authorization`, tenant headers), `OtlpExporterConfig.FromEnv()` (`OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_EXPORTER_OTLP_HEADERS`), retry classification, and OTLP `partialSuccess` response parsing
 
 ## Installation
@@ -139,7 +140,8 @@ LIN_OTEL_TEST_ENDPOINT=http://127.0.0.1:14318 lin test --no-cache
 - **Sampling**: `Sampler.ShouldSample` is parent-based when a valid remote/local parent `SpanContext` is supplied; otherwise the configured `AlwaysOn` / `AlwaysOff` / `TraceIdRatio` policy applies.
 - **Shutdown & flushing**: `TracerProvider.Shutdown()` drops pending spans (counted in `DroppedCount()`), rejects subsequent spans, and makes `FlushWith`/`FlushTraces` no-ops returning `0`. Failed export batches are requeued into the provider instead of being lost.
 - **HTTP headers**: Header names/values containing CR/LF are rejected with `InvalidConfig` (header injection guard).
-- **HTTPS via curl**: Headers and body are passed to `curl` through a temporary `-K` config file (not argv) so credentials and payloads do not appear in the process table. On Unix the file is created empty, restricted to owner-only `0600` permissions before any credentials are written, then truncated and removed after the request. Timeouts use fractional seconds and default to 10s when `timeoutMs <= 0`.
+- **HTTPS transport**: Pure-Lin TLS 1.3 over `lin-community/tls` (no subprocess, temp files, or shell). Certificate chain and hostname verification are always enabled; custom CA PEM bundles can be supplied with `WithRootCaPem()`/`WithCaPem()`. Timeouts default to 10s when `timeoutMs <= 0`.
+- **Redirects & limits**: `http://` and `https://` requests follow up to 5 redirects with relative/absolute `Location` resolution and loop detection. Any scheme/host/port change strips `Authorization`, `Cookie`, and `Host`; safe headers and POST payloads are preserved. Response headers are limited to 64 KiB and bodies to 1 MiB; redirect response bodies are not buffered.
 - **Environment variables**: `OtlpExporterConfig.FromEnv()` supports `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_EXPORTER_OTLP_HEADERS` (values URL-decoded), and `OTEL_EXPORTER_OTLP_TIMEOUT` (ms).
 - **Metric conflicts & cardinality**: Registering the same metric name with a different instrument type is recorded in `Meter.Conflicts()` / `ConflictCount()`; each instrument type is registered under its own type-disambiguated key so both instruments' series are still collected without data loss. Series per instrument are capped at `MAX_SERIES_PER_INSTRUMENT` (2000), with overflow counted by `DroppedSeries()`.
 - **Randomness**: If the OS CSPRNG is unavailable, ID generation falls back to `std.rand.Rng` and increments `RandomFallbackCount()` for observability. The provider hook `SecureRandomBytesWith` is public so callers can inject/observe custom entropy sources.

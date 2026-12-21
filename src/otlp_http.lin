@@ -1,4 +1,4 @@
-//! OTLP/HTTP JSON v1.3 exporter over native `std.net` HTTP/1.1 (`http://`) and system `curl` (`https://`).
+//! OTLP/HTTP JSON v1.3 exporter over native `std.net` HTTP/1.1 (`http://`) and pure-Lin `tls` (`https://`).
 //!
 //! Requires `BuildTarget.HAS_NET`.
 
@@ -97,6 +97,7 @@ pub struct OtlpExporterConfig {
 	pub metricsPath: String
 	pub headers: Map[String, String]
 	pub timeoutMs: I64
+	pub rootCaPem: String
 }
 
 /// Successful HTTP 2xx OTLP export outcome, including optional OTLP `partialSuccess` details.
@@ -127,6 +128,7 @@ def OtlpExporterConfig {
 			metricsPath: "/v1/metrics"
 			headers: hdrs
 			timeoutMs: 10000
+			rootCaPem: ""
 		}
 	}
 
@@ -200,6 +202,7 @@ def OtlpExporterConfig {
 			metricsPath: self.metricsPath
 			headers: next
 			timeoutMs: self.timeoutMs
+			rootCaPem: self.rootCaPem
 		}
 	}
 
@@ -218,7 +221,26 @@ def OtlpExporterConfig {
 			metricsPath: self.metricsPath
 			headers: CloneStringMap(self.headers)
 			timeoutMs: timeoutMs
+			rootCaPem: self.rootCaPem
 		}
+	}
+
+	/// Sets a custom PEM-encoded root CA bundle used to verify HTTPS servers.
+	/// When empty, the platform system root store is used.
+	pub fun WithRootCaPem(self, pem: String) -> OtlpExporterConfig {
+		OtlpExporterConfig{
+			endpoint: self.endpoint
+			tracesPath: self.tracesPath
+			metricsPath: self.metricsPath
+			headers: CloneStringMap(self.headers)
+			timeoutMs: self.timeoutMs
+			rootCaPem: pem
+		}
+	}
+
+	/// Alias for `WithRootCaPem`.
+	pub fun WithCaPem(self, pem: String) -> OtlpExporterConfig {
+		self.WithRootCaPem(pem)
 	}
 
 	/// Overrides the traces endpoint path (default `"/v1/traces"`).
@@ -230,6 +252,7 @@ def OtlpExporterConfig {
 			metricsPath: self.metricsPath
 			headers: CloneStringMap(self.headers)
 			timeoutMs: self.timeoutMs
+			rootCaPem: self.rootCaPem
 		}
 	}
 
@@ -242,6 +265,7 @@ def OtlpExporterConfig {
 			metricsPath: path
 			headers: CloneStringMap(self.headers)
 			timeoutMs: self.timeoutMs
+			rootCaPem: self.rootCaPem
 		}
 	}
 }
@@ -283,7 +307,7 @@ def OtlpHttpExporter {
 		if url.Trim() == "" {
 			return .Err(OtlpError.InvalidConfig("OTLP endpoint URL must not be empty"))
 		}
-		let u = match http.ParseUrl(url) {
+		let u = match ParseOtlpUrl(url) {
 			.Ok(parsed) => parsed
 			.Err(e) => return .Err(OtlpError.InvalidConfig("invalid OTLP URL: " + e))
 		}
@@ -300,7 +324,7 @@ def OtlpHttpExporter {
 			body: payload
 			timeoutMs: self.config.timeoutMs
 		}
-		let resp = if u.scheme == "https" { try ExecuteOtlpHttpsCurl(req) } else { try ExecuteOtlpPlainHttp(req, u) }
+		let resp = try ExecuteOtlpHttpWithRedirects(req, self.config.rootCaPem)
 		if resp.status < 200 || resp.status >= 300 {
 			let detail = resp.body.Trim()
 			let msg = if detail != "" { detail } else { resp.statusText }

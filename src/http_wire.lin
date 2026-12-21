@@ -14,6 +14,32 @@ struct OtlpHttpRequest {
 	timeoutMs: I64
 }
 
+/// Maximum accepted HTTP response header block size (64 KiB).
+const MAX_OTLP_RESPONSE_HEADER_BYTES: I64 = 64 * 1024
+
+/// Maximum accepted HTTP response body size (1 MiB).
+const MAX_OTLP_RESPONSE_BODY_BYTES: I64 = 1024 * 1024
+
+fun OtlpStringToBytes(s: String) -> List[U8] {
+	let out: List[U8] = List[U8].WithCapacity(s.Len())
+	var i = 0
+	for i < s.Len() {
+		out.Push(s.ByteAt(i))
+		i += 1
+	}
+	out
+}
+
+fun OtlpBytesToString(bs: List[U8]) -> String {
+	let sb = StringBuilder.New()
+	var i = 0
+	for i < bs.Len() {
+		sb.AppendByte(bs[i])
+		i += 1
+	}
+	sb.Build()
+}
+
 fun JoinEndpointPath(base: String, path: String) -> String {
 	var cleanBase = base.Trim()
 	for cleanBase.Len() > 0 && cleanBase.ByteAt(cleanBase.Len() - 1) == b'/' {
@@ -94,6 +120,52 @@ fun OtlpFindHeaderEnd(s: String) -> I64 {
 	s.IndexOf("\r\n\r\n")
 }
 
+/// Parses an HTTP/1.1 status line and header block (without the terminating `\r\n\r\n`).
+fun ParseOtlpResponseHead(headerBlock: String) -> http.Response ! String {
+	let firstEnd = OtlpFindCrlf(headerBlock, 0)
+	let firstLine = if firstEnd < 0 { headerBlock } else { headerBlock.Slice(0, firstEnd) }
+	let sp1 = firstLine.IndexOf(" ")
+	if sp1 <= 0 { return .Err("invalid HTTP status line") }
+	let restLine = firstLine.Slice(sp1 + 1, firstLine.Len()).Trim()
+	let sp2 = restLine.IndexOf(" ")
+	let codeStr = if sp2 < 0 { restLine } else { restLine.Slice(0, sp2) }
+	let statusText = if sp2 < 0 { "" } else { restLine.Slice(sp2 + 1, restLine.Len()).Trim() }
+	if codeStr.Len() != 3 { return .Err("invalid HTTP status code: " + codeStr) }
+	var status: I64 = 0
+	var ci = 0
+	for ci < 3 {
+		let b = codeStr.ByteAt(ci)
+		if b < b'0' || b > b'9' { return .Err("invalid HTTP status code: " + codeStr) }
+		status = status * 10 + (b - b'0') as I64
+		ci += 1
+	}
+	if status < 100 || status > 999 {
+		return .Err("invalid HTTP status code: " + codeStr)
+	}
+	let hdrs: Map[String, String] = [:]
+	var pos = if firstEnd < 0 { headerBlock.Len() } else { firstEnd + 2 }
+	for pos < headerBlock.Len() {
+		let lineEnd = OtlpFindCrlf(headerBlock, pos)
+		let rawLine = if lineEnd < 0 { headerBlock.Slice(pos, headerBlock.Len()) } else { headerBlock.Slice(pos, lineEnd) }
+		pos = if lineEnd < 0 { headerBlock.Len() } else { lineEnd + 2 }
+		let line = rawLine.Trim()
+		if line.Len() == 0 { continue }
+		let colon = line.IndexOf(":")
+		if colon <= 0 { continue }
+		let k = line.Slice(0, colon).Trim()
+		let v = line.Slice(colon + 1, line.Len()).Trim()
+		if k.Len() > 0 {
+			hdrs.Set(k, v)
+		}
+	}
+	.Ok(http.Response{
+		status: status
+		statusText: statusText
+		headers: hdrs
+		body: ""
+	})
+}
+
 fun OtlpHexDigitAny(b: U8) -> I64 {
 	if b >= b'0' && b <= b'9' { return (b - b'0') as I64 }
 	if b >= b'a' && b <= b'f' { return 10 + (b - b'a') as I64 }
@@ -137,6 +209,9 @@ fun OtlpDecodeChunkedStream(conn: net.TcpStream, leftover: String) -> String ! O
 	for !done {
 		let lineEnd = OtlpFindCrlf(buf, 0)
 		if lineEnd < 0 {
+			if buf.Len() > 8192 {
+				return .Err(OtlpError.Parse("chunk size line exceeds limit"))
+			}
 			let chunk = match conn.Recv(8192) {
 				.Ok(c) => c
 				.Err(e) => return .Err(OtlpError.Transport("http recv failed: " + e))
@@ -155,6 +230,9 @@ fun OtlpDecodeChunkedStream(conn: net.TcpStream, leftover: String) -> String ! O
 		if chunkSize == 0 {
 			done = true
 			break
+		}
+		if chunkSize > MAX_OTLP_RESPONSE_BODY_BYTES - out.Len() {
+			return .Err(OtlpError.Parse("HTTP response body exceeds 1 MiB limit"))
 		}
 		let dataStart = lineEnd + 2
 		let dataEnd = dataStart + chunkSize
@@ -182,12 +260,15 @@ fun FormatOtlpHttp11Post(req: OtlpHttpRequest, u: http.ParsedUrl) -> String {
 	sb.Append("POST ")
 	sb.Append(u.path)
 	sb.Append(" HTTP/1.1\r\nHost: ")
-	sb.Append(u.host)
 	let defaultPort = if u.scheme == "https" { 443 } else { 80 }
-	if u.port != defaultPort {
-		sb.Append(":")
-		sb.AppendI64(u.port)
+	let urlHost = if u.port == defaultPort { u.host } else { u.host + ":" + I64ToString(u.port) }
+	var hostHeader = urlHost
+	if let .Some(customHost) = OtlpGetHeaderCI(req.headers, "Host") {
+		if customHost.Len() > 0 && !OtlpHasCrlf(customHost) && !customHost.Trim().Contains(" ") {
+			hostHeader = customHost
+		}
 	}
+	sb.Append(hostHeader)
 	sb.Append("\r\n")
 	for k, v in req.headers {
 		if AsciiEqIgnoreCase(k, "Host") || AsciiEqIgnoreCase(k, "Content-Length") || AsciiEqIgnoreCase(k, "Connection") {
@@ -239,9 +320,11 @@ fun ExecuteOtlpPlainHttp(req: OtlpHttpRequest, u: http.ParsedUrl) -> http.Respon
 	for !gotHead {
 		let sep = OtlpFindHeaderEnd(raw)
 		if sep >= 0 {
-			let headRaw = raw.Slice(0, sep + 4)
+			if sep + 4 > MAX_OTLP_RESPONSE_HEADER_BYTES {
+				return .Err(OtlpError.Parse("HTTP response headers exceed 64 KiB"))
+			}
 			leftover = raw.Slice(sep + 4, raw.Len())
-			resp = match http.ParseResponse(headRaw) {
+			resp = match ParseOtlpResponseHead(raw.Slice(0, sep)) {
 				.Ok(r) => r
 				.Err(e) => return .Err(OtlpError.Parse("http response header: " + e))
 			}
@@ -256,9 +339,15 @@ fun ExecuteOtlpPlainHttp(req: OtlpHttpRequest, u: http.ParsedUrl) -> http.Respon
 			return .Err(OtlpError.Transport("connection closed before HTTP headers completed"))
 		}
 		raw = raw + chunk
-		if raw.Len() > 65536 {
+		if raw.Len() > MAX_OTLP_RESPONSE_HEADER_BYTES {
 			return .Err(OtlpError.Parse("HTTP response headers exceed 64 KiB"))
 		}
+	}
+
+	// Redirect responses are followed without reading their bodies (bounded zero-byte discard).
+	if resp.status >= 300 && resp.status < 400 && OtlpGetHeaderCI(resp.headers, "Location") != .None {
+		resp.body = ""
+		return .Ok(resp)
 	}
 
 	if OtlpIsChunked(resp.headers) {
@@ -276,8 +365,16 @@ fun ExecuteOtlpPlainHttp(req: OtlpHttpRequest, u: http.ParsedUrl) -> http.Respon
 			}
 			.None => return .Err(OtlpError.Parse("invalid Content-Length header: " + clStr))
 		}
+		if need > MAX_OTLP_RESPONSE_BODY_BYTES {
+			return .Err(OtlpError.Parse("HTTP response body exceeds 1 MiB limit"))
+		}
 		let sb = StringBuilder.New()
 		sb.Append(leftover)
+		if sb.Len() > need {
+			let built = sb.Build()
+			resp.body = built.Slice(0, need)
+			return .Ok(resp)
+		}
 		for sb.Len() < need {
 			let chunk = match conn.Recv(8192) {
 				.Ok(c) => c
@@ -295,12 +392,18 @@ fun ExecuteOtlpPlainHttp(req: OtlpHttpRequest, u: http.ParsedUrl) -> http.Respon
 
 	let sb = StringBuilder.New()
 	sb.Append(leftover)
+	if sb.Len() > MAX_OTLP_RESPONSE_BODY_BYTES {
+		return .Err(OtlpError.Parse("HTTP response body exceeds 1 MiB limit"))
+	}
 	for {
 		let chunk = match conn.Recv(8192) {
 			.Ok(c) => c
 			.Err(e) => return .Err(OtlpError.Transport("http recv failed: " + e))
 		}
 		if chunk.Len() == 0 { break }
+		if sb.Len() + chunk.Len() > MAX_OTLP_RESPONSE_BODY_BYTES {
+			return .Err(OtlpError.Parse("HTTP response body exceeds 1 MiB limit"))
+		}
 		sb.Append(chunk)
 	}
 	resp.body = sb.Build()
