@@ -34,7 +34,7 @@ Pure-Lin OpenTelemetry SDK (W3C Trace Context, Tracing, Metrics) and OTLP/HTTP J
 
 ```toml
 [dependencies]
-"lin-community/otel" = "0.1.5"
+"lin-community/otel" = "0.1.6"
 ```
 
 ```bash
