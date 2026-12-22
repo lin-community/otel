@@ -33,6 +33,9 @@ jobs:
       - name: Verify toolchain
         run: lin --version
 
+      - name: Fetch dependencies
+        run: lin fetch .
+
       - name: Format check
         run: lin fmt --check
 
