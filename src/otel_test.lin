@@ -932,7 +932,7 @@ fun OptCountSubstr(s: String, needle: String) -> I64 {
 	var count: I64 = 0
 	var pos: I64 = 0
 	for pos < s.Len() {
-		let idx = s.Slice(pos, s.Len()).IndexOf(needle)
+		let idx = s.Slice(pos, s.Len()).IndexOf(needle) ?? -1
 		if idx < 0 { break }
 		count += 1
 		pos += idx + needle.Len()
@@ -1169,9 +1169,9 @@ fun TestOptLargeBatchEncodeAndRenderRegression(t: ^testing.Test) {
 		t.Assert(mixedJson.Contains("\"name\":\"" + nm + "\""), "missing span " + nm)
 		ai += 1
 	}
-	t.Assert(mixedJson.IndexOf("\"A-0\"") < mixedJson.IndexOf("\"A-1\""), "A span order")
-	t.Assert(mixedJson.IndexOf("\"shared.scope\"") < mixedJson.IndexOf("\"other.scope\""), "scope order")
-	t.Assert(mixedJson.IndexOf("\"other.scope\"") < mixedJson.IndexOf("\"B-0\""), "resource group order")
+	t.Assert(mixedJson.IndexOf("\"A-0\"") ?? -1 < mixedJson.IndexOf("\"A-1\"") ?? -1, "A span order")
+	t.Assert(mixedJson.IndexOf("\"shared.scope\"") ?? -1 < mixedJson.IndexOf("\"other.scope\"") ?? -1, "scope order")
+	t.Assert(mixedJson.IndexOf("\"other.scope\"") ?? -1 < mixedJson.IndexOf("\"B-0\"") ?? -1, "resource group order")
 
 	// Large metrics render/collect buffer regression.
 	let mp = MeterProvider.NewWithStartTime(res, 1710000000000000000)

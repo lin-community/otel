@@ -177,7 +177,7 @@ def OtlpExporterConfig {
 						let hk = item.Slice(0, eqIdx).Trim()
 						let rawHv = item.Slice(eqIdx + 1, item.Len()).Trim()
 						let hv = match encoding.UrlDecode(rawHv) {
-							.Ok(decoded) => decoded
+							.Ok(decoded) => String.FromBytes(decoded.AsSlice())
 							.Err(_) => rawHv
 						}
 						if hk.Len() > 0 {

@@ -6,6 +6,7 @@
 import std.http
 import std.net
 import std.strings
+import std.time
 
 struct OtlpHttpRequest {
 	url: String
@@ -77,7 +78,7 @@ fun OtlpGetHeaderCI(hdrs: Map[String, String], name: String) -> ?String {
 
 fun OtlpIsChunked(hdrs: Map[String, String]) -> Bool {
 	match OtlpGetHeaderCI(hdrs, "Transfer-Encoding") {
-		.Some(v) => v.ToLower().Contains("chunked")
+		.Some(v) => v.ToAsciiLower().Contains("chunked")
 		.None => false
 	}
 }
@@ -111,23 +112,23 @@ fun OtlpValidateHeaders(hdrs: Map[String, String]) -> Unit ! String {
 
 fun OtlpFindCrlf(s: String, start: I64) -> I64 {
 	if start >= s.Len() { return -1 }
-	let idx = s.Slice(start, s.Len()).IndexOf("\r\n")
+	let idx = s.Slice(start, s.Len()).IndexOf("\r\n") ?? -1
 	if idx < 0 { return -1 }
 	start + idx
 }
 
 fun OtlpFindHeaderEnd(s: String) -> I64 {
-	s.IndexOf("\r\n\r\n")
+	s.IndexOf("\r\n\r\n") ?? -1
 }
 
 /// Parses an HTTP/1.1 status line and header block (without the terminating `\r\n\r\n`).
 fun ParseOtlpResponseHead(headerBlock: String) -> http.Response ! String {
 	let firstEnd = OtlpFindCrlf(headerBlock, 0)
 	let firstLine = if firstEnd < 0 { headerBlock } else { headerBlock.Slice(0, firstEnd) }
-	let sp1 = firstLine.IndexOf(" ")
+	let sp1 = firstLine.IndexOf(" ") ?? -1
 	if sp1 <= 0 { return .Err("invalid HTTP status line") }
 	let restLine = firstLine.Slice(sp1 + 1, firstLine.Len()).Trim()
-	let sp2 = restLine.IndexOf(" ")
+	let sp2 = restLine.IndexOf(" ") ?? -1
 	let codeStr = if sp2 < 0 { restLine } else { restLine.Slice(0, sp2) }
 	let statusText = if sp2 < 0 { "" } else { restLine.Slice(sp2 + 1, restLine.Len()).Trim() }
 	if codeStr.Len() != 3 { return .Err("invalid HTTP status code: " + codeStr) }
@@ -150,7 +151,7 @@ fun ParseOtlpResponseHead(headerBlock: String) -> http.Response ! String {
 		pos = if lineEnd < 0 { headerBlock.Len() } else { lineEnd + 2 }
 		let line = rawLine.Trim()
 		if line.Len() == 0 { continue }
-		let colon = line.IndexOf(":")
+		let colon = line.IndexOf(":") ?? -1
 		if colon <= 0 { continue }
 		let k = line.Slice(0, colon).Trim()
 		let v = line.Slice(colon + 1, line.Len()).Trim()
@@ -202,6 +203,17 @@ fun OtlpParseChunkSize(line: String) -> I64 ! String {
 	.Ok(acc)
 }
 
+fun OtlpTcpRecvStr(conn: net.TcpStream, maxBytes: I64) -> String ! String {
+	var c = conn
+	let buf: List[U8] = []
+	let got = match c.Read(buf, maxBytes) {
+		.Ok(n) => n
+		.Err(e) => return .Err(e.message)
+	}
+	if got == 0 { return .Ok("") }
+	.Ok(String.FromBytes(buf.AsSlice()))
+}
+
 fun OtlpDecodeChunkedStream(conn: net.TcpStream, leftover: String) -> String ! OtlpError {
 	var buf = leftover
 	let out = StringBuilder.New()
@@ -212,7 +224,7 @@ fun OtlpDecodeChunkedStream(conn: net.TcpStream, leftover: String) -> String ! O
 			if buf.Len() > 8192 {
 				return .Err(OtlpError.Parse("chunk size line exceeds limit"))
 			}
-			let chunk = match conn.Recv(8192) {
+			let chunk = match OtlpTcpRecvStr(conn, 8192) {
 				.Ok(c) => c
 				.Err(e) => return .Err(OtlpError.Transport("http recv failed: " + e))
 			}
@@ -237,7 +249,7 @@ fun OtlpDecodeChunkedStream(conn: net.TcpStream, leftover: String) -> String ! O
 		let dataStart = lineEnd + 2
 		let dataEnd = dataStart + chunkSize
 		for dataEnd + 2 > buf.Len() {
-			let chunk = match conn.Recv(8192) {
+			let chunk = match OtlpTcpRecvStr(conn, 8192) {
 				.Ok(c) => c
 				.Err(e) => return .Err(OtlpError.Transport("http recv failed: " + e))
 			}
@@ -261,7 +273,7 @@ fun FormatOtlpHttp11Post(req: OtlpHttpRequest, u: http.ParsedUrl) -> String {
 	sb.Append(u.path)
 	sb.Append(" HTTP/1.1\r\nHost: ")
 	let defaultPort = if u.scheme == "https" { 443 } else { 80 }
-	let urlHost = if u.port == defaultPort { u.host } else { u.host + ":" + I64ToString(u.port) }
+	let urlHost = if u.port as I64 == defaultPort { u.host } else { u.host + ":" + I64ToString(u.port as I64) }
 	var hostHeader = urlHost
 	if let .Some(customHost) = OtlpGetHeaderCI(req.headers, "Host") {
 		if customHost.Len() > 0 && !OtlpHasCrlf(customHost) && !customHost.Trim().Contains(" ") {
@@ -288,25 +300,38 @@ fun FormatOtlpHttp11Post(req: OtlpHttpRequest, u: http.ParsedUrl) -> String {
 }
 
 fun OtlpSendAll(conn: net.TcpStream, data: String) -> Unit ! String {
-	try conn.SendAll(data)
+	var c = conn
+	let bytes = data.Bytes()
+	var off: I64 = 0
+	for off < bytes.Len() {
+		let sent = match c.Write(bytes[off..bytes.Len()]) {
+			.Ok(n) => n
+			.Err(e) => return .Err(e.message)
+		}
+		if sent <= 0 { return .Err("tcp write returned 0 bytes") }
+		off += sent
+	}
 	.Ok(.())
 }
 
 fun ExecuteOtlpPlainHttp(req: OtlpHttpRequest, u: http.ParsedUrl) -> http.Response ! OtlpError {
-	let ip = match net.ResolveHost(u.host) {
-		.Ok(addr) => addr
-		.Err(e) => return .Err(OtlpError.Transport("dns resolve failed: " + e))
+	let ips = match net.Resolve(u.host) {
+		.Ok(addrs) => addrs
+		.Err(e) => return .Err(OtlpError.Transport("dns resolve failed: " + e.message))
 	}
-	var conn = match net.TcpStream.Connect(ip, u.port) {
+	if ips.Len() == 0 {
+		return .Err(OtlpError.Transport("dns resolve returned no addresses for " + u.host))
+	}
+	var conn = match net.TcpStream.Connect(net.SocketAddr.New(ips[0], u.port)) {
 		.Ok(c) => c
-		.Err(e) => return .Err(OtlpError.Transport("tcp connect failed: " + e))
+		.Err(e) => return .Err(OtlpError.Transport("tcp connect failed: " + e.message))
 	}
 	defer {
 		conn.Close()
 	}
 	if req.timeoutMs > 0 {
-		conn.SetReadTimeoutMs(req.timeoutMs)
-		conn.SetWriteTimeoutMs(req.timeoutMs)
+		conn.SetReadTimeout(time.Duration.FromMillis(req.timeoutMs))
+		conn.SetWriteTimeout(time.Duration.FromMillis(req.timeoutMs))
 	}
 	let wire = FormatOtlpHttp11Post(req, u)
 	if let .Err(e) = OtlpSendAll(conn, wire) {
@@ -331,7 +356,7 @@ fun ExecuteOtlpPlainHttp(req: OtlpHttpRequest, u: http.ParsedUrl) -> http.Respon
 			gotHead = true
 			break
 		}
-		let chunk = match conn.Recv(4096) {
+		let chunk = match OtlpTcpRecvStr(conn, 4096) {
 			.Ok(c) => c
 			.Err(e) => return .Err(OtlpError.Transport("http recv failed: " + e))
 		}
@@ -376,7 +401,7 @@ fun ExecuteOtlpPlainHttp(req: OtlpHttpRequest, u: http.ParsedUrl) -> http.Respon
 			return .Ok(resp)
 		}
 		for sb.Len() < need {
-			let chunk = match conn.Recv(8192) {
+			let chunk = match OtlpTcpRecvStr(conn, 8192) {
 				.Ok(c) => c
 				.Err(e) => return .Err(OtlpError.Transport("http recv failed: " + e))
 			}
@@ -396,7 +421,7 @@ fun ExecuteOtlpPlainHttp(req: OtlpHttpRequest, u: http.ParsedUrl) -> http.Respon
 		return .Err(OtlpError.Parse("HTTP response body exceeds 1 MiB limit"))
 	}
 	for {
-		let chunk = match conn.Recv(8192) {
+		let chunk = match OtlpTcpRecvStr(conn, 8192) {
 			.Ok(c) => c
 			.Err(e) => return .Err(OtlpError.Transport("http recv failed: " + e))
 		}

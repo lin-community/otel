@@ -24,9 +24,9 @@ fun ParseOtlpUrl(url: String) -> http.ParsedUrl ! String {
 		}
 		ci += 1
 	}
-	let sep = url.IndexOf("://")
+	let sep = url.IndexOf("://") ?? -1
 	if sep <= 0 { return .Err("URL must include http:// or https://") }
-	let scheme = url.Slice(0, sep).ToLower()
+	let scheme = url.Slice(0, sep).ToAsciiLower()
 	if scheme != "http" && scheme != "https" {
 		return .Err("unsupported OTLP URL scheme: " + scheme)
 	}
@@ -75,7 +75,7 @@ fun ParseOtlpUrl(url: String) -> http.ParsedUrl ! String {
 	}
 	let tail = url.Slice(authEnd, url.Len())
 	var pathRaw = tail
-	let hash = tail.IndexOf("#")
+	let hash = tail.IndexOf("#") ?? -1
 	if hash >= 0 {
 		pathRaw = tail.Slice(0, hash)
 	}
@@ -91,27 +91,27 @@ fun ParseOtlpUrl(url: String) -> http.ParsedUrl ! String {
 	.Ok(http.ParsedUrl{
 		scheme: scheme
 		host: host
-		port: port
+		port: port as U16
 		path: path
 	})
 }
 
 fun OtlpFormatParsedUrl(u: http.ParsedUrl) -> String {
 	let defaultPort = if u.scheme == "https" { 443 } else { 80 }
-	let authority = if u.port == defaultPort { u.host } else { u.host + ":" + I64ToString(u.port) }
+	let authority = if u.port as I64 == defaultPort { u.host } else { u.host + ":" + I64ToString(u.port as I64) }
 	u.scheme + "://" + authority + u.path
 }
 
 fun OtlpUrlAuthority(u: http.ParsedUrl) -> String {
-	u.host + ":" + I64ToString(u.port)
+	u.host + ":" + I64ToString(u.port as I64)
 }
 
 fun OtlpOriginKey(u: http.ParsedUrl) -> String {
-	u.scheme.ToLower() + "://" + u.host.ToLower() + ":" + I64ToString(u.port)
+	u.scheme.ToAsciiLower() + "://" + u.host.ToAsciiLower() + ":" + I64ToString(u.port as I64)
 }
 
 fun OtlpUrlVisitKey(u: http.ParsedUrl) -> String {
-	u.scheme.ToLower() + "://" + u.host.ToLower() + ":" + I64ToString(u.port) + u.path
+	u.scheme.ToAsciiLower() + "://" + u.host.ToAsciiLower() + ":" + I64ToString(u.port as I64) + u.path
 }
 
 fun OtlpListContainsString(xs: List[String], target: String) -> Bool {
@@ -126,7 +126,7 @@ fun OtlpListContainsString(xs: List[String], target: String) -> Bool {
 fun OtlpStripSensitiveHeaders(hdrs: Map[String, String]) -> Map[String, String] {
 	let out: Map[String, String] = [:]
 	for k, v in hdrs {
-		let lk = k.Trim().ToLower()
+		let lk = k.Trim().ToAsciiLower()
 		if lk == "authorization" || lk == "proxy-authorization" || lk == "cookie" || lk == "host" {
 			continue
 		}
@@ -145,7 +145,7 @@ fun OtlpRedirectSchemePrefix(s: String) -> String {
 	var i = 0
 	for i < s.Len() {
 		let b = s.ByteAt(i)
-		if b == b':' { return s.Slice(0, i).ToLower() }
+		if b == b':' { return s.Slice(0, i).ToAsciiLower() }
 		if b == b'/' || b == b'?' || b == b'#' { return "" }
 		i += 1
 	}
@@ -153,7 +153,7 @@ fun OtlpRedirectSchemePrefix(s: String) -> String {
 }
 
 fun OtlpNormalizePath(raw: String) -> String {
-	let qIdx = raw.IndexOf("?")
+	let qIdx = raw.IndexOf("?") ?? -1
 	let pathPart = if qIdx >= 0 { raw.Slice(0, qIdx) } else { raw }
 	let query = if qIdx >= 0 { raw.Slice(qIdx, raw.Len()) } else { "" }
 	let trailingSlash = pathPart.Len() > 0 && pathPart.ByteAt(pathPart.Len() - 1) == b'/'
@@ -210,7 +210,7 @@ fun ResolveOtlpRedirectUrl(currentUrl: String, current: http.ParsedUrl, location
 		return .Ok(OtlpFormatParsedUrl(parsed))
 	}
 	if loc.StartsWith("?") {
-		let qIdx = current.path.IndexOf("?")
+		let qIdx = current.path.IndexOf("?") ?? -1
 		let basePath = if qIdx >= 0 { current.path.Slice(0, qIdx) } else { current.path }
 		let parsed = try ParseOtlpUrl(current.scheme + "://" + OtlpUrlAuthority(current) + basePath + loc)
 		return .Ok(OtlpFormatParsedUrl(parsed))
@@ -219,7 +219,7 @@ fun ResolveOtlpRedirectUrl(currentUrl: String, current: http.ParsedUrl, location
 		let parsed = try ParseOtlpUrl(current.scheme + "://" + OtlpUrlAuthority(current) + current.path)
 		return .Ok(OtlpFormatParsedUrl(parsed))
 	}
-	let qIdx = current.path.IndexOf("?")
+	let qIdx = current.path.IndexOf("?") ?? -1
 	let pathOnly = if qIdx >= 0 { current.path.Slice(0, qIdx) } else { current.path }
 	var lastSlash = -1
 	var pi = 0

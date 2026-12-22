@@ -6,27 +6,49 @@ import std.os
 import std.testing
 import tls
 
+fun TestServeOne(listener: net.TcpListener, handler: (http.Request) -> http.Response) -> Unit ! String {
+	var ln = listener
+	var conn = match ln.Accept() {
+		.Ok(c) => c
+		.Err(e) => return .Err(e.message)
+	}
+	defer {
+		conn.Close()
+	}
+	let raw = RawReadRequestWithBody(conn)
+	let req = match http.ParseRequest(raw) {
+		.Ok(r) => r
+		.Err(e) => return .Err(e.message)
+	}
+	let resp = handler(req)
+	let wire = match resp.Format() {
+		.Ok(s) => s
+		.Err(e) => return .Err(e.message)
+	}
+	OtlpSendAll(conn, wire)
+}
+
 // ============================================================================
 // Loopback HTTP OTLP Export Test (100% offline)
 // ============================================================================
 
 @Test
 fun TestLoopbackOtlpHttpExport(t: ^testing.Test) {
-	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
 		.Ok(l) => l
 		.Err(e) => {
-			t.Fail("TcpListener.Listen failed: " + e)
+			t.Fail("TcpListener.Listen failed: " + e.message)
 			return
 		}
 	}
 	defer {
 		listener.Close()
 	}
-	let port = listener.Port()
+	let port = listener.Port() as I64
 
 	let srv = spawn {
 		// 1. POST /v1/traces -> 200 OK {}
-		_ = http.ServeOne(listener, (req: http.Request) => {
+		_ = TestServeOne(listener, (req: http.Request) => {
 			let ct = req.headers.GetOr("Content-Type", "")
 			let auth = req.headers.GetOr("Authorization", "")
 			let custom = req.headers.GetOr("X-Tenant", "")
@@ -40,7 +62,7 @@ fun TestLoopbackOtlpHttpExport(t: ^testing.Test) {
 		})
 
 		// 2. POST /v1/metrics -> 200 OK with partialSuccess
-		_ = http.ServeOne(listener, (req: http.Request) => {
+		_ = TestServeOne(listener, (req: http.Request) => {
 			if req.method != "POST" || req.path != "/v1/metrics" {
 				return http.Response.New(404, "Not Found", "{\"error\":\"wrong path\"}")
 			}
@@ -51,7 +73,7 @@ fun TestLoopbackOtlpHttpExport(t: ^testing.Test) {
 		})
 
 		// 3. POST /v1/traces -> 429 Too Many Requests (retryable)
-		_ = http.ServeOne(listener, (req: http.Request) => {
+		_ = TestServeOne(listener, (req: http.Request) => {
 			_ = req
 			http.Response.New(429, "Too Many Requests", "rate limited")
 		})
@@ -173,11 +195,11 @@ fun RawReadRequest(stream: net.TcpStream) -> String {
 	let buf = box ""
 	var got = false
 	for !got {
-		match stream.Recv(4096) {
+		match OtlpTcpRecvStr(stream, 4096) {
 			.Ok(chunk) => {
 				if chunk.Len() == 0 { break }
 				*buf = *buf + chunk
-				if buf.IndexOf("\r\n\r\n") >= 0 {
+				if buf.IndexOf("\r\n\r\n") ?? -1 >= 0 {
 					got = true
 				}
 			}
@@ -191,11 +213,11 @@ fun RawReadRequestWithBody(stream: net.TcpStream) -> String {
 	let buf = box ""
 	var headEnd: I64 = -1
 	for headEnd < 0 {
-		match stream.Recv(4096) {
+		match OtlpTcpRecvStr(stream, 4096) {
 			.Ok(chunk) => {
 				if chunk.Len() == 0 { break }
 				*buf = *buf + chunk
-				headEnd = buf.IndexOf("\r\n\r\n")
+				headEnd = buf.IndexOf("\r\n\r\n") ?? -1
 			}
 			.Err(_) => break
 		}
@@ -205,7 +227,7 @@ fun RawReadRequestWithBody(stream: net.TcpStream) -> String {
 	let need = TestHeaderContentLength(head)
 	let bodyStart = headEnd + 4
 	for buf.Len() < bodyStart + need {
-		match stream.Recv(4096) {
+		match OtlpTcpRecvStr(stream, 4096) {
 			.Ok(chunk) => {
 				if chunk.Len() == 0 { break }
 				*buf = *buf + chunk
@@ -217,7 +239,7 @@ fun RawReadRequestWithBody(stream: net.TcpStream) -> String {
 }
 
 fun TestRequestBody(raw: String) -> String {
-	let sep = raw.IndexOf("\r\n\r\n")
+	let sep = raw.IndexOf("\r\n\r\n") ?? -1
 	if sep < 0 { return "" }
 	raw.Slice(sep + 4, raw.Len())
 }
@@ -228,20 +250,20 @@ fun TestP0HttpTruncatedInvalidContentLengthChunkedAndInvalidJson(t: ^testing.Tes
 	var ci: I64 = 0
 	for ci < cases.Len() {
 		let mode = cases[ci]
-		let listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+		let listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
 			.Ok(l) => l
 			.Err(e) => {
-				t.Fail("listener failed: " + e)
+				t.Fail("listener failed: " + e.message)
 				return
 			}
 		}
-		let port = listener.Port()
+		let port = listener.Port() as I64
 		let doneCh = Channel[String].New(1)
 		_ = spawn {
 			var srv = match listener.Accept() {
 				.Ok(s) => s
 				.Err(e) => {
-					_ = doneCh <- "accept failed: " + e
+					_ = doneCh <- "accept failed: " + e.message
 					return
 				}
 			}
@@ -259,7 +281,7 @@ fun TestP0HttpTruncatedInvalidContentLengthChunkedAndInvalidJson(t: ^testing.Tes
 			} else {
 				"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nnot-json"
 			}
-			_ = srv.Send(resp)
+			_ = OtlpSendAll(srv, resp)
 			srv.Close()
 			var l = listener
 			l.Close()
@@ -375,26 +397,26 @@ fun TestOpt7ChunkedAndNoContentLengthAndStatusClassification(t: ^testing.Test) {
 	var mi: I64 = 0
 	for mi < modes.Len() {
 		let mode = modes[mi]
-		let listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+		let listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
 			.Ok(l) => l
 			.Err(e) => {
-				t.Fail("listener failed: " + e)
+				t.Fail("listener failed: " + e.message)
 				return
 			}
 		}
-		let port = listener.Port()
+		let port = listener.Port() as I64
 		let doneCh = Channel[String].New(1)
 		_ = spawn {
 			var srv = match listener.Accept() {
 				.Ok(s) => s
 				.Err(e) => {
-					_ = doneCh <- "accept failed: " + e
+					_ = doneCh <- "accept failed: " + e.message
 					return
 				}
 			}
 			_ = RawReadRequest(srv)
 			let resp = if mode == "chunked_ok" { "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n2\r\n{}\r\n0\r\n\r\n" } else { "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{}" }
-			_ = srv.Send(resp)
+			_ = OtlpSendAll(srv, resp)
 			srv.Close()
 			var l = listener
 			l.Close()
@@ -451,16 +473,16 @@ fun TestP0ChunkSizeValidation(t: ^testing.Test) {
 
 @Test
 fun TestOptLargeBatchFlushTracesExport(t: ^testing.Test) {
-	let listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+	let listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
 		.Ok(l) => l
 		.Err(e) => {
-			t.Fail("listener failed: " + e)
+			t.Fail("listener failed: " + e.message)
 			return
 		}
 	}
-	let port = listener.Port()
+	let port = listener.Port() as I64
 	let srv = spawn {
-		_ = http.ServeOne(listener, (req: http.Request) => {
+		_ = TestServeOne(listener, (req: http.Request) => {
 			if req.method != "POST" || req.path != "/v1/traces" {
 				return http.Response.New(404, "Not Found", "{\"error\":\"wrong path\"}")
 			}
@@ -496,13 +518,13 @@ fun TestOptLargeBatchFlushTracesExport(t: ^testing.Test) {
 // ============================================================================
 
 fun TestFirstLine(raw: String) -> String {
-	let idx = raw.IndexOf("\r\n")
+	let idx = raw.IndexOf("\r\n") ?? -1
 	if idx < 0 { return raw }
 	raw.Slice(0, idx)
 }
 
 fun TestHeaderValue(raw: String, name: String) -> String {
-	let sep = raw.IndexOf("\r\n\r\n")
+	let sep = raw.IndexOf("\r\n\r\n") ?? -1
 	let head = if sep >= 0 { raw.Slice(0, sep) } else { raw }
 	let firstEnd = OtlpFindCrlf(head, 0)
 	var pos = if firstEnd < 0 { head.Len() } else { firstEnd + 2 }
@@ -510,7 +532,7 @@ fun TestHeaderValue(raw: String, name: String) -> String {
 		let lineEnd = OtlpFindCrlf(head, pos)
 		let line = if lineEnd < 0 { head.Slice(pos, head.Len()) } else { head.Slice(pos, lineEnd) }
 		pos = if lineEnd < 0 { head.Len() } else { lineEnd + 2 }
-		let colon = line.IndexOf(":")
+		let colon = line.IndexOf(":") ?? -1
 		if colon > 0 {
 			let k = line.Slice(0, colon).Trim()
 			let v = line.Slice(colon + 1, line.Len()).Trim()
@@ -538,14 +560,14 @@ fun TestLoopbackTls13OtlpHttpExport(t: ^testing.Test) {
 	srvCfg.alpnProtocols = ["http/1.1"]
 	let certPem = tls.EncodePemBlock("CERTIFICATE", srvCfg.certChainDer[0])
 
-	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
 		.Ok(l) => l
 		.Err(e) => {
-			t.Fail("TcpListener.Listen failed: " + e)
+			t.Fail("TcpListener.Listen failed: " + e.message)
 			return
 		}
 	}
-	let port = listener.Port()
+	let port = listener.Port() as I64
 
 	let srvTask = spawn {
 		let tcp = match listener.Accept() {
@@ -565,7 +587,7 @@ fun TestLoopbackTls13OtlpHttpExport(t: ^testing.Test) {
 			}
 			if chunk.Len() == 0 { return false }
 			buffered = buffered + OtlpBytesToString(chunk)
-			sep = buffered.IndexOf("\r\n\r\n")
+			sep = buffered.IndexOf("\r\n\r\n") ?? -1
 		}
 		var head = buffered.Slice(0, sep)
 		let need = TestHeaderContentLength(head)
@@ -615,23 +637,23 @@ fun TestLoopbackTls13OtlpHttpExport(t: ^testing.Test) {
 
 @Test
 fun TestRedirectCrossOriginStripsAuthCookieHost(t: ^testing.Test) {
-	var listenerA = match net.TcpListener.Listen("127.0.0.1", 0) {
+	var listenerA = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
 		.Ok(l) => l
 		.Err(e) => {
-			t.Fail("listen A failed: " + e)
+			t.Fail("listen A failed: " + e.message)
 			return
 		}
 	}
-	var listenerB = match net.TcpListener.Listen("127.0.0.1", 0) {
+	var listenerB = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
 		.Ok(l) => l
 		.Err(e) => {
 			listenerA.Close()
-			t.Fail("listen B failed: " + e)
+			t.Fail("listen B failed: " + e.message)
 			return
 		}
 	}
-	let portA = listenerA.Port()
-	let portB = listenerB.Port()
+	let portA = listenerA.Port() as I64
+	let portB = listenerB.Port() as I64
 
 	let taskA = spawn {
 		var srv = match listenerA.Accept() {
@@ -646,7 +668,7 @@ fun TestRedirectCrossOriginStripsAuthCookieHost(t: ^testing.Test) {
 		let host = TestHeaderValue(raw, "Host")
 		let ok = line.StartsWith("POST /start HTTP/1.1") && auth == "Bearer cross-secret" && proxyAuth == "Basic proxysupersecret" && cookie == "sid=topsecret" && host == "first.example"
 		let resp = "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:" + I64ToString(portB) + "/final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-		_ = srv.Send(resp)
+		_ = OtlpSendAll(srv, resp)
 		srv.Close()
 		ok
 	}
@@ -665,7 +687,7 @@ fun TestRedirectCrossOriginStripsAuthCookieHost(t: ^testing.Test) {
 		let ct = TestHeaderValue(raw, "Content-Type")
 		let ok = line.StartsWith("POST /final HTTP/1.1") && auth == "" && proxyAuth == "" && cookie == "" && host == "127.0.0.1:" + I64ToString(portB) && tenant == "lin" && ct == "application/json"
 		let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
-		_ = srv.Send(resp)
+		_ = OtlpSendAll(srv, resp)
 		srv.Close()
 		ok
 	}
@@ -697,14 +719,14 @@ fun TestRedirectCrossOriginStripsAuthCookieHost(t: ^testing.Test) {
 
 @Test
 fun TestRedirectSameOriginRetainsAuthCookieHost(t: ^testing.Test) {
-	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
 		.Ok(l) => l
 		.Err(e) => {
-			t.Fail("listen failed: " + e)
+			t.Fail("listen failed: " + e.message)
 			return
 		}
 	}
-	let port = listener.Port()
+	let port = listener.Port() as I64
 	let srvTask = spawn {
 		var count: I64 = 0
 		for count < 2 {
@@ -721,19 +743,19 @@ fun TestRedirectSameOriginRetainsAuthCookieHost(t: ^testing.Test) {
 			let ok = auth == "Bearer same-secret" && cookie == "sid=same" && host == "same.example" && tenant == "lin"
 			if !ok {
 				let resp = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-				_ = srv.Send(resp)
+				_ = OtlpSendAll(srv, resp)
 				srv.Close()
 				return false
 			}
 			if line.StartsWith("POST /start HTTP/1.1") {
 				let resp = "HTTP/1.1 302 Found\r\nLocation: /final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-				_ = srv.Send(resp)
+				_ = OtlpSendAll(srv, resp)
 			} else if line.StartsWith("POST /final HTTP/1.1") {
 				let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
-				_ = srv.Send(resp)
+				_ = OtlpSendAll(srv, resp)
 			} else {
 				let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-				_ = srv.Send(resp)
+				_ = OtlpSendAll(srv, resp)
 			}
 			srv.Close()
 			count += 1
@@ -766,14 +788,14 @@ fun TestRedirectSameOriginRetainsAuthCookieHost(t: ^testing.Test) {
 @Test
 fun TestRedirectMaxLoopAndInvalidLocationRejected(t: ^testing.Test) {
 	// 1. Maximum redirects (5) exceeded.
-	var listenerMax = match net.TcpListener.Listen("127.0.0.1", 0) {
+	var listenerMax = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
 		.Ok(l) => l
 		.Err(e) => {
-			t.Fail("listen max failed: " + e)
+			t.Fail("listen max failed: " + e.message)
 			return
 		}
 	}
-	let portMax = listenerMax.Port()
+	let portMax = listenerMax.Port() as I64
 	let maxTask = spawn {
 		var i: I64 = 0
 		for i < 10 {
@@ -783,7 +805,7 @@ fun TestRedirectMaxLoopAndInvalidLocationRejected(t: ^testing.Test) {
 			}
 			_ = RawReadRequest(srv)
 			let resp = "HTTP/1.1 302 Found\r\nLocation: /next?step=" + I64ToString(i + 1) + "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-			_ = srv.Send(resp)
+			_ = OtlpSendAll(srv, resp)
 			srv.Close()
 			i += 1
 		}
@@ -805,14 +827,14 @@ fun TestRedirectMaxLoopAndInvalidLocationRejected(t: ^testing.Test) {
 	_ = maxTask.Join()
 
 	// 2. Redirect loop detected.
-	var listenerLoop = match net.TcpListener.Listen("127.0.0.1", 0) {
+	var listenerLoop = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
 		.Ok(l) => l
 		.Err(e) => {
-			t.Fail("listen loop failed: " + e)
+			t.Fail("listen loop failed: " + e.message)
 			return
 		}
 	}
-	let portLoop = listenerLoop.Port()
+	let portLoop = listenerLoop.Port() as I64
 	let loopTask = spawn {
 		var srv = match listenerLoop.Accept() {
 			.Ok(s) => s
@@ -820,7 +842,7 @@ fun TestRedirectMaxLoopAndInvalidLocationRejected(t: ^testing.Test) {
 		}
 		_ = RawReadRequest(srv)
 		let resp = "HTTP/1.1 302 Found\r\nLocation: /loop\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-		_ = srv.Send(resp)
+		_ = OtlpSendAll(srv, resp)
 		srv.Close()
 		true
 	}
@@ -840,14 +862,14 @@ fun TestRedirectMaxLoopAndInvalidLocationRejected(t: ^testing.Test) {
 	_ = loopTask.Join()
 
 	// 3. Invalid Location scheme rejected.
-	var listenerBad = match net.TcpListener.Listen("127.0.0.1", 0) {
+	var listenerBad = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
 		.Ok(l) => l
 		.Err(e) => {
-			t.Fail("listen bad failed: " + e)
+			t.Fail("listen bad failed: " + e.message)
 			return
 		}
 	}
-	let portBad = listenerBad.Port()
+	let portBad = listenerBad.Port() as I64
 	let badTask = spawn {
 		var srv = match listenerBad.Accept() {
 			.Ok(s) => s
@@ -855,7 +877,7 @@ fun TestRedirectMaxLoopAndInvalidLocationRejected(t: ^testing.Test) {
 		}
 		_ = RawReadRequest(srv)
 		let resp = "HTTP/1.1 302 Found\r\nLocation: ftp://evil.invalid/x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-		_ = srv.Send(resp)
+		_ = OtlpSendAll(srv, resp)
 		srv.Close()
 		true
 	}
@@ -900,33 +922,33 @@ fun TestOversizedResponseHeaderAndBodyRejected(t: ^testing.Test) {
 	var mi: I64 = 0
 	for mi < modes.Len() {
 		let mode = modes[mi]
-		let listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+		let listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
 			.Ok(l) => l
 			.Err(e) => {
-				t.Fail("listener failed: " + e)
+				t.Fail("listener failed: " + e.message)
 				return
 			}
 		}
-		let port = listener.Port()
+		let port = listener.Port() as I64
 		let doneCh = Channel[String].New(1)
 		_ = spawn {
 			var srv = match listener.Accept() {
 				.Ok(s) => s
 				.Err(e) => {
-					_ = doneCh <- "accept failed: " + e
+					_ = doneCh <- "accept failed: " + e.message
 					return
 				}
 			}
 			_ = RawReadRequest(srv)
 			if mode == "oversize_cl" {
 				let resp = "HTTP/1.1 200 OK\r\nContent-Length: 1048577\r\nConnection: close\r\n\r\n{}"
-				_ = srv.Send(resp)
+				_ = OtlpSendAll(srv, resp)
 			} else if mode == "oversize_chunked" {
 				let resp = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n100001\r\n{}"
-				_ = srv.Send(resp)
+				_ = OtlpSendAll(srv, resp)
 			} else {
 				let resp = "HTTP/1.1 200 OK\r\nX-Big: " + "A".Repeat(70000) + "\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
-				_ = srv.Send(resp)
+				_ = OtlpSendAll(srv, resp)
 			}
 			srv.Close()
 			var l = listener
@@ -1013,20 +1035,20 @@ fun TestRedirectNonFollowableStatusesReturnHttpStatusWithoutSecondRequest(t: ^te
 	for ci < codes.Len() {
 		let code = codes[ci]
 		let reason = reasons[ci]
-		let listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+		let listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
 			.Ok(l) => l
 			.Err(e) => {
-				t.Fail("listener failed: " + e)
+				t.Fail("listener failed: " + e.message)
 				return
 			}
 		}
-		let port = listener.Port()
+		let port = listener.Port() as I64
 		let doneCh = Channel[String].New(1)
 		_ = spawn {
 			var srv = match listener.Accept() {
 				.Ok(s) => s
 				.Err(e) => {
-					_ = doneCh <- "accept failed: " + e
+					_ = doneCh <- "accept failed: " + e.message
 					return
 				}
 			}
@@ -1034,7 +1056,7 @@ fun TestRedirectNonFollowableStatusesReturnHttpStatusWithoutSecondRequest(t: ^te
 			l.Close()
 			_ = RawReadRequest(srv)
 			let resp = "HTTP/1.1 " + I64ToString(code) + " " + reason + "\r\nLocation: /should-not-follow\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-			_ = srv.Send(resp)
+			_ = OtlpSendAll(srv, resp)
 			srv.Close()
 			_ = doneCh <- "ok"
 		}
@@ -1062,14 +1084,14 @@ fun TestRedirect307And308PreservePostMethodAndBody(t: ^testing.Test) {
 	var si: I64 = 0
 	for si < statuses.Len() {
 		let code = statuses[si]
-		var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+		var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
 			.Ok(l) => l
 			.Err(e) => {
-				t.Fail("listener failed: " + e)
+				t.Fail("listener failed: " + e.message)
 				return
 			}
 		}
-		let port = listener.Port()
+		let port = listener.Port() as I64
 		let srvTask = spawn {
 			var srv1 = match listener.Accept() {
 				.Ok(s) => s
@@ -1082,7 +1104,7 @@ fun TestRedirect307And308PreservePostMethodAndBody(t: ^testing.Test) {
 			let auth1 = TestHeaderValue(raw1, "Authorization")
 			let ok1 = line1.StartsWith("POST /start HTTP/1.1") && body1.Contains("\"preserve-span\"") && ct1 == "application/json" && auth1 == "Bearer keep-secret"
 			let resp1 = "HTTP/1.1 " + I64ToString(code) + " Redirect\r\nLocation: /final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-			_ = srv1.Send(resp1)
+			_ = OtlpSendAll(srv1, resp1)
 			srv1.Close()
 			if !ok1 { return false }
 			var srv2 = match listener.Accept() {
@@ -1096,7 +1118,7 @@ fun TestRedirect307And308PreservePostMethodAndBody(t: ^testing.Test) {
 			let auth2 = TestHeaderValue(raw2, "Authorization")
 			let ok2 = line2.StartsWith("POST /final HTTP/1.1") && body2.Contains("\"preserve-span\"") && body2 == body1 && ct2 == "application/json" && auth2 == "Bearer keep-secret"
 			let resp2 = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
-			_ = srv2.Send(resp2)
+			_ = OtlpSendAll(srv2, resp2)
 			srv2.Close()
 			ok2
 		}
@@ -1131,20 +1153,20 @@ fun TestPlainHttpHeaderEndCheckedBeforeSizeLimit(t: ^testing.Test) {
 	var mi: I64 = 0
 	for mi < modes.Len() {
 		let mode = modes[mi]
-		let listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+		let listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
 			.Ok(l) => l
 			.Err(e) => {
-				t.Fail("listener failed: " + e)
+				t.Fail("listener failed: " + e.message)
 				return
 			}
 		}
-		let port = listener.Port()
+		let port = listener.Port() as I64
 		let doneCh = Channel[String].New(1)
 		_ = spawn {
 			var srv = match listener.Accept() {
 				.Ok(s) => s
 				.Err(e) => {
-					_ = doneCh <- "accept failed: " + e
+					_ = doneCh <- "accept failed: " + e.message
 					return
 				}
 			}
@@ -1156,7 +1178,7 @@ fun TestPlainHttpHeaderEndCheckedBeforeSizeLimit(t: ^testing.Test) {
 			} else {
 				"HTTP/1.1 200 OK\r\nX-Big: " + "A".Repeat(70000) + "\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
 			}
-			_ = srv.Send(resp)
+			_ = OtlpSendAll(srv, resp)
 			srv.Close()
 			var l = listener
 			l.Close()

@@ -9,6 +9,7 @@
 import std.http
 import std.net
 import std.strings
+import std.time
 import tls
 
 const DEFAULT_OTLP_HTTPS_TIMEOUT_MS: I64 = 10000
@@ -34,17 +35,20 @@ fun ExecuteOtlpHttps(req: OtlpHttpRequest, u: http.ParsedUrl, rootCaPem: String)
 		}
 	}
 
-	let ip = match net.ResolveHost(u.host) {
-		.Ok(addr) => addr
-		.Err(e) => return .Err(OtlpError.Transport("https: dns resolve failed: " + e))
+	let ips = match net.Resolve(u.host) {
+		.Ok(addrs) => addrs
+		.Err(e) => return .Err(OtlpError.Transport("https: dns resolve failed: " + e.message))
 	}
-	var tcp = match net.TcpStream.ConnectTimeoutMs(ip, u.port, timeoutMs) {
+	if ips.Len() == 0 {
+		return .Err(OtlpError.Transport("https: dns resolve returned no addresses for " + u.host))
+	}
+	var tcp = match net.TcpStream.ConnectWith(net.SocketAddr.New(ips[0], u.port), net.ConnectOptions{ timeout: time.Duration.FromMillis(timeoutMs) }) {
 		.Ok(c) => c
-		.Err(e) => return .Err(OtlpError.Transport("https: tcp connect failed: " + e))
+		.Err(e) => return .Err(OtlpError.Transport("https: tcp connect failed: " + e.message))
 	}
 	_ = tcp.SetNoDelay(true)
-	tcp.SetReadTimeoutMs(timeoutMs)
-	tcp.SetWriteTimeoutMs(timeoutMs)
+	tcp.SetReadTimeout(time.Duration.FromMillis(timeoutMs))
+	tcp.SetWriteTimeout(time.Duration.FromMillis(timeoutMs))
 
 	var stream = match tls.TlsClient.Handshake(tcp, u.host, tlsCfg) {
 		.Ok(s) => s
@@ -76,7 +80,7 @@ fun ExecuteOtlpHttps(req: OtlpHttpRequest, u: http.ParsedUrl, rootCaPem: String)
 			return .Err(OtlpError.Transport("https: connection closed before HTTP headers completed"))
 		}
 		raw = raw + OtlpBytesToString(chunkBytes)
-		hdrEnd = raw.IndexOf("\r\n\r\n")
+		hdrEnd = raw.IndexOf("\r\n\r\n") ?? -1
 		if hdrEnd < 0 && raw.Len() > MAX_OTLP_RESPONSE_HEADER_BYTES {
 			return .Err(OtlpError.Parse("https: HTTP response headers exceed 64 KiB"))
 		}
