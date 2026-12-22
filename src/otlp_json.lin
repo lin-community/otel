@@ -1,6 +1,8 @@
 //! OTLP/HTTP JSON v1.3 Protobuf-JSON encoder for traces (`/v1/traces`) and metrics (`/v1/metrics`),
 //! plus response `partialSuccess` decoding.
 
+import std.json
+
 const OTLP_AGGREGATION_TEMPORALITY_CUMULATIVE: I64 = 2
 
 fun JsonHexLower(n: I64) -> U8 {
@@ -541,7 +543,7 @@ pub fun EncodeResourceMetricsListJson(rms: List[ResourceMetrics]) -> String {
 }
 
 // ============================================================================
-// Lightweight JSON Parser for OTLP Response (`partialSuccess` / errors)
+// OTLP Response (`partialSuccess` / error) Decoding with value-type std.json
 // ============================================================================
 
 struct OtlpPartialInfo {
@@ -550,306 +552,36 @@ struct OtlpPartialInfo {
 	errorMessage: String
 }
 
-struct MiniJsonEntry {
-	key: String
-	val: ^MiniJsonVal
-}
-
-enum MiniJsonVal {
-	Null
-	Bool(Bool)
-	Int(I64)
-	Str(String)
-	Arr(List[^MiniJsonVal])
-	Obj(List[MiniJsonEntry])
-}
-
-def MiniJsonVal {
-	fun Get(self, key: String) -> ?^MiniJsonVal {
-		match self {
-			.Obj(entries) => {
-				var i = 0
-				for i < entries.Len() {
-					if entries[i].key == key { return .Some(entries[i].val) }
-					i += 1
-				}
-				.None
-			}
-			_ => .None
-		}
-	}
-
-	fun AsStr(self) -> ?String {
-		match self {
-			.Str(s) => .Some(s)
-			_ => .None
-		}
-	}
-
-	fun AsI64Flexible(self) -> ?I64 {
-		match self {
-			.Int(n) => .Some(n)
-			.Str(s) => I64.Parse(s)
-			_ => .None
-		}
-	}
-}
-
-struct MiniJsonParser {
-	src: String
-	pos: I64
-	depth: I64
-}
-
-def MiniJsonParser {
-	fun SkipWs(var self) {
-		for self.pos < self.src.Len() {
-			let b = self.src.ByteAt(self.pos)
-			if b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' {
-				self.pos += 1
-			} else {
-				break
-			}
-		}
-	}
-
-	fun Peek(self) -> ?U8 {
-		self.src.GetByte(self.pos)
-	}
-
-	fun ParseVal(var self) -> ^MiniJsonVal ! String {
-		self.SkipWs()
-		if self.depth > 64 { return .Err("json depth exceeded") }
-		let b = match self.Peek() {
-			.Some(c) => c
-			.None => return .Err("unexpected EOF")
-		}
-		if b == b'"' {
-			let s = try self.ParseStr()
-			return .Ok(box MiniJsonVal.Str(s))
-		}
-		if b == b'{' { return self.ParseObj() }
-		if b == b'[' { return self.ParseArr() }
-		if b == b't' && self.pos + 4 <= self.src.Len() && self.src.Slice(self.pos, self.pos + 4) == "true" {
-			self.pos += 4
-			return .Ok(box MiniJsonVal.Bool(true))
-		}
-		if b == b'f' && self.pos + 5 <= self.src.Len() && self.src.Slice(self.pos, self.pos + 5) == "false" {
-			self.pos += 5
-			return .Ok(box MiniJsonVal.Bool(false))
-		}
-		if b == b'n' && self.pos + 4 <= self.src.Len() && self.src.Slice(self.pos, self.pos + 4) == "null" {
-			self.pos += 4
-			return .Ok(box MiniJsonVal.Null)
-		}
-		if b == b'-' || b >= b'0' && b <= b'9' { return self.ParseNum() }
-		.Err("unexpected json token")
-	}
-
-	fun ParseNum(var self) -> ^MiniJsonVal ! String {
-		let start = self.pos
-		if self.pos < self.src.Len() && self.src.ByteAt(self.pos) == b'-' {
-			self.pos += 1
-		}
-		for self.pos < self.src.Len() {
-			let c = self.src.ByteAt(self.pos)
-			if c >= b'0' && c <= b'9' || c == b'.' || c == b'e' || c == b'E' || c == b'+' || c == b'-' {
-				self.pos += 1
-			} else {
-				break
-			}
-		}
-		let raw = self.src.Slice(start, self.pos)
-		match I64.Parse(raw) {
-			.Some(n) => .Ok(box MiniJsonVal.Int(n))
-			.None => .Ok(box MiniJsonVal.Str(raw))
-		}
-	}
-
-	fun ParseHex4(var self) -> I64 ! String {
-		if self.pos + 4 > self.src.Len() { return .Err("truncated \\u escape") }
-		var acc: I64 = 0
-		var i = 0
-		for i < 4 {
-			let b = self.src.ByteAt(self.pos)
-			self.pos += 1
-			var d: I64 = -1
-			if b >= b'0' && b <= b'9' {
-				d = (b - b'0') as I64
-			} else if b >= b'a' && b <= b'f' {
-				d = 10 + (b - b'a') as I64
-			} else if b >= b'A' && b <= b'F' {
-				d = 10 + (b - b'A') as I64
-			}
-			if d < 0 { return .Err("invalid hex digit in \\u escape") }
-			acc = acc * 16 + d
-			i += 1
-		}
-		.Ok(acc)
-	}
-
-	fun ParseStr(var self) -> String ! String {
-		if self.Peek() != .Some(b'"') { return .Err("expected '\"'") }
-		self.pos += 1
-		let sb = StringBuilder.New()
-		for self.pos < self.src.Len() {
-			let b = self.src.ByteAt(self.pos)
-			if b == b'"' {
-				self.pos += 1
-				return .Ok(sb.Build())
-			}
-			if b == b'\\' {
-				self.pos += 1
-				if self.pos >= self.src.Len() { return .Err("unterminated escape") }
-				let e = self.src.ByteAt(self.pos)
-				self.pos += 1
-				if e == b'"' {
-					sb.AppendByte(b'"')
-				} else if e == b'\\' {
-					sb.AppendByte(b'\\')
-				} else if e == b'/' {
-					sb.AppendByte(b'/')
-				} else if e == b'n' {
-					sb.AppendByte(b'\n')
-				} else if e == b'r' {
-					sb.AppendByte(b'\r')
-				} else if e == b't' {
-					sb.AppendByte(b'\t')
-				} else if e == b'b' {
-					sb.AppendByte(0x08 as U8)
-				} else if e == b'f' {
-					sb.AppendByte(0x0C as U8)
-				} else if e == b'u' {
-					var cp = try self.ParseHex4()
-					if cp >= 0xD800 && cp <= 0xDBFF {
-						if self.pos + 2 > self.src.Len() || self.src.ByteAt(self.pos) != b'\\' || self.src.ByteAt(self.pos + 1) != b'u' {
-							return .Err("missing low surrogate in \\u escape")
-						}
-						self.pos += 2
-						let lo = try self.ParseHex4()
-						if lo < 0xDC00 || lo > 0xDFFF {
-							return .Err("invalid low surrogate in \\u escape")
-						}
-						cp = 0x10000 + (cp - 0xD800) * 0x400 + (lo - 0xDC00)
-					} else if cp >= 0xDC00 && cp <= 0xDFFF {
-						return .Err("unexpected low surrogate in \\u escape")
-					}
-					AppendUtf8Codepoint(sb, cp)
-				} else {
-					return .Err("invalid escape sequence")
-				}
-			} else {
-				sb.AppendByte(b)
-				self.pos += 1
-			}
-		}
-		.Err("unterminated string")
-	}
-
-	fun ParseArr(var self) -> ^MiniJsonVal ! String {
-		self.depth += 1
-		self.pos += 1
-		let items: List[^MiniJsonVal] = []
-		self.SkipWs()
-		if self.Peek() == .Some(b']') {
-			self.pos += 1
-			self.depth -= 1
-			return .Ok(box MiniJsonVal.Arr(items))
-		}
-		for {
-			let item = try self.ParseVal()
-			items.Push(item)
-			self.SkipWs()
-			match self.Peek() {
-				.Some(b',') => {
-					self.pos += 1
-				}
-				.Some(b']') => {
-					self.pos += 1
-					self.depth -= 1
-					return .Ok(box MiniJsonVal.Arr(items))
-				}
-				_ => return .Err("expected ',' or ']'")
-			}
-		}
-		.Err("unterminated array")
-	}
-
-	fun ParseObj(var self) -> ^MiniJsonVal ! String {
-		self.depth += 1
-		self.pos += 1
-		let entries: List[MiniJsonEntry] = []
-		self.SkipWs()
-		if self.Peek() == .Some(b'}') {
-			self.pos += 1
-			self.depth -= 1
-			return .Ok(box MiniJsonVal.Obj(entries))
-		}
-		for {
-			self.SkipWs()
-			let k = try self.ParseStr()
-			self.SkipWs()
-			if self.Peek() != .Some(b':') { return .Err("expected ':'") }
-			self.pos += 1
-			let v = try self.ParseVal()
-			entries.Push(MiniJsonEntry{ key: k; val: v })
-			self.SkipWs()
-			match self.Peek() {
-				.Some(b',') => {
-					self.pos += 1
-				}
-				.Some(b'}') => {
-					self.pos += 1
-					self.depth -= 1
-					return .Ok(box MiniJsonVal.Obj(entries))
-				}
-				_ => return .Err("expected ',' or '}'")
-			}
-		}
-		.Err("unterminated object")
-	}
-}
-
-fun AppendUtf8Codepoint(sb: StringBuilder, cp: I64) {
-	if cp < 0x80 {
-		sb.AppendByte(cp as U8)
-	} else if cp < 0x800 {
-		sb.AppendByte((0xC0 | cp >> 6) as U8)
-		sb.AppendByte((0x80 | cp & 0x3F) as U8)
-	} else if cp < 0x10000 {
-		sb.AppendByte((0xE0 | cp >> 12) as U8)
-		sb.AppendByte((0x80 | cp >> 6 & 0x3F) as U8)
-		sb.AppendByte((0x80 | cp & 0x3F) as U8)
-	} else {
-		sb.AppendByte((0xF0 | cp >> 18) as U8)
-		sb.AppendByte((0x80 | cp >> 12 & 0x3F) as U8)
-		sb.AppendByte((0x80 | cp >> 6 & 0x3F) as U8)
-		sb.AppendByte((0x80 | cp & 0x3F) as U8)
+/// Coerces an OTLP JSON numeric string or integer value into `I64`.
+fun OtlpJsonAsI64(v: json.JsonValue) -> ?I64 {
+	match v {
+		.Int(n) => .Some(n)
+		.Str(s) => I64.Parse(s)
+		_ => .None
 	}
 }
 
 fun ParseOtlpPartialSuccess(body: String, countField: String) -> OtlpPartialInfo ! String {
-	let trimmed = TrimHttpOws(body)
-	if trimmed.Len() == 0 {
+	if TrimHttpOws(body).Len() == 0 {
 		return .Ok(OtlpPartialInfo{ hasPartial: false; rejectedCount: 0; errorMessage: "" })
 	}
-	var p = MiniJsonParser{ src: body; pos: 0; depth: 0 }
-	let root = try p.ParseVal()
-	p.SkipWs()
-	if p.pos != body.Len() { return .Err("trailing data after JSON value") }
-	let ps = match (*root).Get("partialSuccess") {
-		.Some(v) => *v
+	let root = match json.JsonValue.Parse(body) {
+		.Ok(v) => v
+		.Err(e) => return .Err(e.ToString())
+	}
+	let ps = match root.Get("partialSuccess") {
+		.Some(v) => v
 		.None => return .Ok(OtlpPartialInfo{ hasPartial: false; rejectedCount: 0; errorMessage: "" })
 	}
 	var rejected: I64 = 0
 	if let .Some(rv) = ps.Get(countField) {
-		if let .Some(n) = (*rv).AsI64Flexible() {
+		if let .Some(n) = OtlpJsonAsI64(rv) {
 			rejected = n
 		}
 	}
 	var msg = ""
 	if let .Some(mv) = ps.Get("errorMessage") {
-		if let .Some(s) = (*mv).AsStr() {
+		if let .Some(s) = mv.AsStr() {
 			msg = s
 		}
 	}

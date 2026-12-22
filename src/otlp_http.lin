@@ -162,7 +162,7 @@ def OtlpExporterConfig {
 				for end < n && rawHdrs.ByteAt(end) != b',' {
 					end += 1
 				}
-				let item = rawHdrs.Slice(start, end).Trim()
+				let item = rawHdrs[start..end].Trim()
 				if item.Len() > 0 {
 					var eqIdx: I64 = -1
 					var k = 0
@@ -174,8 +174,8 @@ def OtlpExporterConfig {
 						k += 1
 					}
 					if eqIdx > 0 {
-						let hk = item.Slice(0, eqIdx).Trim()
-						let rawHv = item.Slice(eqIdx + 1, item.Len()).Trim()
+						let hk = item[0..eqIdx].Trim()
+						let rawHv = item[eqIdx + 1..item.Len()].Trim()
 						let hv = match encoding.UrlDecode(rawHv) {
 							.Ok(decoded) => String.FromBytes(decoded.AsSlice())
 							.Err(_) => rawHv

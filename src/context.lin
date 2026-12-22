@@ -69,7 +69,7 @@ fun TrimHttpOws(s: String) -> String {
 			break
 		}
 	}
-	s.Slice(start, end)
+	s[start..end]
 }
 
 fun BytesToU64BE(bs: List[U8], offset: I64) -> U64 {
@@ -529,7 +529,7 @@ def TraceState {
 			for end < n && header.ByteAt(end) != b',' {
 				end += 1
 			}
-			let member = TrimHttpOws(header.Slice(start, end))
+			let member = TrimHttpOws(header[start..end])
 			if member.Len() > 0 {
 				var eqIdx: I64 = -1
 				var k = 0
@@ -541,8 +541,8 @@ def TraceState {
 					k += 1
 				}
 				if eqIdx <= 0 { return .Err("otel: invalid tracestate list member: " + member) }
-				let key = member.Slice(0, eqIdx)
-				let val = member.Slice(eqIdx + 1, member.Len())
+				let key = member[0..eqIdx]
+				let val = member[eqIdx + 1..member.Len()]
 				if !ValidateTraceStateKey(key) {
 					return .Err("otel: invalid tracestate key: " + key)
 				}
@@ -768,8 +768,8 @@ pub fun ParseTraceparent(header: String) -> SpanContext ! String {
 			}
 		}
 	}
-	let traceId = try TraceId.FromHex(s.Slice(3, 35))
-	let spanId = try SpanId.FromHex(s.Slice(36, 52))
+	let traceId = try TraceId.FromHex(s[3..35])
+	let spanId = try SpanId.FromHex(s[36..52])
 	let flagsU64 = try ParseHexU64Lower(s, 53, 2)
 	let flags = TraceFlags.FromByte((flagsU64 & 0xFF as U64) as U8)
 	.Ok(SpanContext{

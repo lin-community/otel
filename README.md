@@ -25,7 +25,8 @@ Pure-Lin OpenTelemetry SDK (W3C Trace Context, Tracing, Metrics) and OTLP/HTTP J
   - `Meter`, `MeterProvider`, and `CollectMetrics()` with order-independent canonical attribute series keys
 - **OTLP/HTTP JSON v1.3 Exporter (`@file:When(BuildTarget.HAS_NET)`)**:
   - Spec-compliant Protobuf-JSON encoding for `/v1/traces` (`ExportTraceServiceRequest`) and `/v1/metrics` (`ExportMetricsServiceRequest`), including uint64 nanosecond timestamps as JSON strings, lowercase hex `traceId`/`spanId`, and typed `anyValue`
-  - Native `std.net` HTTP/1.1 POST transport for `http://` endpoints and pure-Lin TLS 1.3 (`lin-community/tls`) HTTP/1.1 transport for `https://` endpoints with system root CAs or `OtlpExporterConfig.WithRootCaPem()` / `WithCaPem()` (`rootCaPem` defaults to `""`, and struct literals may omit it)
+  - Native `std.net` HTTP/1.1 POST transport for `http://` endpoints and pure-Lin TLS 1.3 (`lin-community/tls`) HTTP/1.1 transport for `https://` endpoints (IPv4/hostnames and bracketed IPv6 literals such as `http://[::1]:4318`) with system root CAs or `OtlpExporterConfig.WithRootCaPem()` / `WithCaPem()` (`rootCaPem` defaults to `""`, and struct literals may omit it)
+  - Byte-oriented streaming reads with a compacting read buffer (no `List[U8]`/`String` per-chunk glue copies) and strict `std.json` value-type decoding for OTLP `partialSuccess` responses
   - Bounded redirect following (`301`, `302`, `307`, `308`; max 5 hops, loop detection) with cross-origin stripping of `Authorization`, `Proxy-Authorization`, `Cookie`, and `Host`. `300`, `303`, `304`, `305`, and other 3xx statuses are not followed and surface as `HttpStatus` errors without a second request (in particular, `303 See Other` never replays the POST body).
   - Custom headers (`Authorization`, tenant headers), `OtlpExporterConfig.FromEnv()` (`OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_EXPORTER_OTLP_HEADERS`), retry classification, and OTLP `partialSuccess` response parsing
 
@@ -33,7 +34,7 @@ Pure-Lin OpenTelemetry SDK (W3C Trace Context, Tracing, Metrics) and OTLP/HTTP J
 
 ```toml
 [dependencies]
-"lin-community/otel" = "0.1.0"
+"lin-community/otel" = "0.1.5"
 ```
 
 ```bash
@@ -124,9 +125,16 @@ pub fun Main() -> I64 {
 Default tests are 100% offline and include a loopback HTTP OTLP server test:
 
 ```bash
-lin fmt --check
-lin check --deny-warnings
-lin test --no-cache
+lin fmt --check .
+lin check --deny-warnings .
+lin test --no-cache .
+lin test --no-cache --race .
+```
+
+To run the encoder, tracing/metrics exporter, and loopback HTTP transport benchmarks:
+
+```bash
+lin bench . --samples 5 --time 200ms
 ```
 
 To also execute the live OpenTelemetry Collector integration test against a local OTLP/HTTP Collector (e.g. `otel/opentelemetry-collector` listening on `:14318`):
@@ -140,9 +148,9 @@ LIN_OTEL_TEST_ENDPOINT=http://127.0.0.1:14318 lin test --no-cache
 - **Sampling**: `Sampler.ShouldSample` is parent-based when a valid remote/local parent `SpanContext` is supplied; otherwise the configured `AlwaysOn` / `AlwaysOff` / `TraceIdRatio` policy applies.
 - **Shutdown & flushing**: `TracerProvider.Shutdown()` drops pending spans (counted in `DroppedCount()`), rejects subsequent spans, and makes `FlushWith`/`FlushTraces` no-ops returning `0`. Failed export batches are requeued into the provider instead of being lost.
 - **HTTP headers**: Header names/values containing CR/LF are rejected with `InvalidConfig` (header injection guard).
-- **HTTPS transport**: Pure-Lin TLS 1.3 over `lin-community/tls` (no subprocess, temp files, or shell). Certificate chain and hostname verification are always enabled; custom CA PEM bundles can be supplied with `WithRootCaPem()`/`WithCaPem()`. `OtlpExporterConfig.rootCaPem` defaults to `""` (system root store) and may be omitted when constructing the struct literally. Timeouts default to 10s when `timeoutMs <= 0`.
+- **HTTPS transport**: Pure-Lin TLS 1.3 over `lin-community/tls` (no subprocess, temp files, or shell). Certificate chain and hostname verification are always enabled; custom CA PEM bundles can be supplied with `WithRootCaPem()`/`WithCaPem()`. `OtlpExporterConfig.rootCaPem` defaults to `""` (system root store) and may be omitted when constructing the struct literally. Timeouts default to 10s when `timeoutMs <= 0`. Plain HTTP and HTTPS both use the same byte-buffered response reader; IPv6 literals are bracketed in URLs, `Host` headers, and origin keys.
 - **Redirects & limits**: `http://` and `https://` requests follow only `301`, `302`, `307`, and `308` redirects (up to 5 hops) with relative/absolute `Location` resolution and loop detection, preserving the POST method and payload. `300`, `303`, `304`, `305`, and other 3xx responses are treated as non-success responses and returned as `HttpStatus` errors without issuing a follow-up request; `303 See Other` is deliberately not followed so the OTLP POST body is never replayed to a `GET`. Any scheme/host/port change strips `Authorization`, `Proxy-Authorization` (matched case-insensitively), `Cookie`, and `Host`; safe headers and POST payloads are preserved. Response headers are limited to 64 KiB and bodies to 1 MiB; followable redirect response bodies are not buffered.
-- **Environment variables**: `OtlpExporterConfig.FromEnv()` supports `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_EXPORTER_OTLP_HEADERS` (values URL-decoded), and `OTEL_EXPORTER_OTLP_TIMEOUT` (ms).
+- **Environment variables**: `OtlpExporterConfig.FromEnv()` supports `OTEL_EXPORTER_OTLP_ENDPOINT` (including `http://[::1]:4318`), `OTEL_EXPORTER_OTLP_HEADERS` (values URL-decoded), and `OTEL_EXPORTER_OTLP_TIMEOUT` (ms).
 - **Metric conflicts & cardinality**: Registering the same metric name with a different instrument type is recorded in `Meter.Conflicts()` / `ConflictCount()`; each instrument type is registered under its own type-disambiguated key so both instruments' series are still collected without data loss. Series per instrument are capped at `MAX_SERIES_PER_INSTRUMENT` (2000), with overflow counted by `DroppedSeries()`.
 - **Randomness**: If the OS CSPRNG is unavailable, ID generation falls back to `std.rand.Rng` and increments `RandomFallbackCount()` for observability. The provider hook `SecureRandomBytesWith` is public so callers can inject/observe custom entropy sources.
 

@@ -9,10 +9,36 @@
 @file:When(BuildTarget.HAS_NET)
 
 import std.http
+import std.net
 import std.strings
 
 const MAX_OTLP_REDIRECTS: I64 = 5
 const MAX_OTLP_LOCATION_BYTES: I64 = 4096
+
+fun OtlpParsePort(portStr: String) -> I64 ! String {
+	if portStr.Len() == 0 { return .Err("empty port in URL") }
+	var p: I64 = 0
+	var pi = 0
+	for pi < portStr.Len() {
+		let b = portStr.ByteAt(pi)
+		if b < b'0' || b > b'9' { return .Err("invalid port in URL") }
+		p = p * 10 + (b - b'0') as I64
+		if p > 65535 { return .Err("port out of range in URL") }
+		pi += 1
+	}
+	if p <= 0 { return .Err("port out of range in URL") }
+	.Ok(p)
+}
+
+fun OtlpIsIpv6Literal(host: String) -> Bool {
+	match net.IpAddr.Parse(host) {
+		.Some(ip) => match ip {
+			.V6(_) => true
+			.V4(_) => false
+		}
+		.None => false
+	}
+}
 
 fun ParseOtlpUrl(url: String) -> http.ParsedUrl ! String {
 	if url.Len() == 0 { return .Err("URL must not be empty") }
@@ -26,7 +52,7 @@ fun ParseOtlpUrl(url: String) -> http.ParsedUrl ! String {
 	}
 	let sep = url.IndexOf("://") ?? -1
 	if sep <= 0 { return .Err("URL must include http:// or https://") }
-	let scheme = url.Slice(0, sep).ToAsciiLower()
+	let scheme = url[0..sep].ToAsciiLower()
 	if scheme != "http" && scheme != "https" {
 		return .Err("unsupported OTLP URL scheme: " + scheme)
 	}
@@ -41,43 +67,60 @@ fun ParseOtlpUrl(url: String) -> http.ParsedUrl ! String {
 		}
 		i += 1
 	}
-	let authority = url.Slice(restStart, authEnd)
+	let authority = url[restStart..authEnd]
 	if authority.Len() == 0 { return .Err("empty host in URL") }
-	var col = -1
-	var ai = 0
-	for ai < authority.Len() {
-		let b = authority.ByteAt(ai)
-		if b == b'@' || b == b'\\' { return .Err("invalid authority in URL") }
-		if b == b':' {
-			if col >= 0 { return .Err("invalid authority in URL") }
-			col = ai
-		}
-		ai += 1
-	}
-	let host = if col >= 0 { authority.Slice(0, col) } else { authority }
-	if host.Len() == 0 { return .Err("empty host in URL") }
 	let defaultPort = if scheme == "https" { 443 } else { 80 }
+	var host = ""
 	var port = defaultPort
-	if col >= 0 {
-		let portStr = authority.Slice(col + 1, authority.Len())
-		if portStr.Len() == 0 { return .Err("empty port in URL") }
-		var p: I64 = 0
-		var pi = 0
-		for pi < portStr.Len() {
-			let b = portStr.ByteAt(pi)
-			if b < b'0' || b > b'9' { return .Err("invalid port in URL") }
-			p = p * 10 + (b - b'0') as I64
-			if p > 65535 { return .Err("port out of range in URL") }
-			pi += 1
+	if authority.ByteAt(0) == b'[' {
+		var closeIdx = -1
+		var bi = 1
+		for bi < authority.Len() {
+			let b = authority.ByteAt(bi)
+			if b == b']' {
+				closeIdx = bi
+				break
+			}
+			if b == b'@' || b == b'\\' || b == b'[' {
+				return .Err("invalid authority in URL")
+			}
+			bi += 1
 		}
-		if p <= 0 { return .Err("port out of range in URL") }
-		port = p
+		if closeIdx < 0 { return .Err("invalid authority in URL") }
+		let inner = authority[1..closeIdx]
+		if inner.Len() == 0 { return .Err("empty host in URL") }
+		if !OtlpIsIpv6Literal(inner) { return .Err("invalid IPv6 host in URL") }
+		host = inner
+		let after = authority[closeIdx + 1..authority.Len()]
+		if after.Len() > 0 {
+			if after.ByteAt(0) != b':' { return .Err("invalid authority in URL") }
+			port = try OtlpParsePort(after[1..after.Len()])
+		}
+	} else {
+		var col = -1
+		var ai = 0
+		for ai < authority.Len() {
+			let b = authority.ByteAt(ai)
+			if b == b'@' || b == b'\\' || b == b'[' || b == b']' {
+				return .Err("invalid authority in URL")
+			}
+			if b == b':' {
+				if col >= 0 { return .Err("invalid authority in URL") }
+				col = ai
+			}
+			ai += 1
+		}
+		host = if col >= 0 { authority[0..col] } else { authority }
+		if host.Len() == 0 { return .Err("empty host in URL") }
+		if col >= 0 {
+			port = try OtlpParsePort(authority[col + 1..authority.Len()])
+		}
 	}
-	let tail = url.Slice(authEnd, url.Len())
+	let tail = url[authEnd..url.Len()]
 	var pathRaw = tail
 	let hash = tail.IndexOf("#") ?? -1
 	if hash >= 0 {
-		pathRaw = tail.Slice(0, hash)
+		pathRaw = tail[0..hash]
 	}
 	let path = if pathRaw.Len() == 0 {
 		"/"
@@ -98,20 +141,21 @@ fun ParseOtlpUrl(url: String) -> http.ParsedUrl ! String {
 
 fun OtlpFormatParsedUrl(u: http.ParsedUrl) -> String {
 	let defaultPort = if u.scheme == "https" { 443 } else { 80 }
-	let authority = if u.port as I64 == defaultPort { u.host } else { u.host + ":" + I64ToString(u.port as I64) }
+	let hostPart = OtlpHostBrackets(u.host)
+	let authority = if u.port as I64 == defaultPort { hostPart } else { hostPart + ":" + I64ToString(u.port as I64) }
 	u.scheme + "://" + authority + u.path
 }
 
 fun OtlpUrlAuthority(u: http.ParsedUrl) -> String {
-	u.host + ":" + I64ToString(u.port as I64)
+	OtlpHostBrackets(u.host) + ":" + I64ToString(u.port as I64)
 }
 
 fun OtlpOriginKey(u: http.ParsedUrl) -> String {
-	u.scheme.ToAsciiLower() + "://" + u.host.ToAsciiLower() + ":" + I64ToString(u.port as I64)
+	u.scheme.ToAsciiLower() + "://" + OtlpHostBrackets(u.host.ToAsciiLower()) + ":" + I64ToString(u.port as I64)
 }
 
 fun OtlpUrlVisitKey(u: http.ParsedUrl) -> String {
-	u.scheme.ToAsciiLower() + "://" + u.host.ToAsciiLower() + ":" + I64ToString(u.port as I64) + u.path
+	u.scheme.ToAsciiLower() + "://" + OtlpHostBrackets(u.host.ToAsciiLower()) + ":" + I64ToString(u.port as I64) + u.path
 }
 
 fun OtlpListContainsString(xs: List[String], target: String) -> Bool {
@@ -145,7 +189,7 @@ fun OtlpRedirectSchemePrefix(s: String) -> String {
 	var i = 0
 	for i < s.Len() {
 		let b = s.ByteAt(i)
-		if b == b':' { return s.Slice(0, i).ToAsciiLower() }
+		if b == b':' { return s[0..i].ToAsciiLower() }
 		if b == b'/' || b == b'?' || b == b'#' { return "" }
 		i += 1
 	}
@@ -154,15 +198,18 @@ fun OtlpRedirectSchemePrefix(s: String) -> String {
 
 fun OtlpNormalizePath(raw: String) -> String {
 	let qIdx = raw.IndexOf("?") ?? -1
-	let pathPart = if qIdx >= 0 { raw.Slice(0, qIdx) } else { raw }
-	let query = if qIdx >= 0 { raw.Slice(qIdx, raw.Len()) } else { "" }
+	let pathPart = if qIdx >= 0 { raw[0..qIdx] } else { raw }
+	let query = if qIdx >= 0 { raw[qIdx..raw.Len()] } else { "" }
 	let trailingSlash = pathPart.Len() > 0 && pathPart.ByteAt(pathPart.Len() - 1) == b'/'
 	let segs: List[String] = []
 	for seg in pathPart.Split("/") {
 		if seg == "" || seg == "." { continue }
 		if seg == ".." {
 			if segs.Len() > 0 {
-				_ = segs.Pop()
+				match segs.Pop() {
+					.Some(_) => {}
+					.None => {}
+				}
 			}
 			continue
 		}
@@ -211,7 +258,7 @@ fun ResolveOtlpRedirectUrl(currentUrl: String, current: http.ParsedUrl, location
 	}
 	if loc.StartsWith("?") {
 		let qIdx = current.path.IndexOf("?") ?? -1
-		let basePath = if qIdx >= 0 { current.path.Slice(0, qIdx) } else { current.path }
+		let basePath = if qIdx >= 0 { current.path[0..qIdx] } else { current.path }
 		let parsed = try ParseOtlpUrl(current.scheme + "://" + OtlpUrlAuthority(current) + basePath + loc)
 		return .Ok(OtlpFormatParsedUrl(parsed))
 	}
@@ -220,7 +267,7 @@ fun ResolveOtlpRedirectUrl(currentUrl: String, current: http.ParsedUrl, location
 		return .Ok(OtlpFormatParsedUrl(parsed))
 	}
 	let qIdx = current.path.IndexOf("?") ?? -1
-	let pathOnly = if qIdx >= 0 { current.path.Slice(0, qIdx) } else { current.path }
+	let pathOnly = if qIdx >= 0 { current.path[0..qIdx] } else { current.path }
 	var lastSlash = -1
 	var pi = 0
 	for pi < pathOnly.Len() {
@@ -229,7 +276,7 @@ fun ResolveOtlpRedirectUrl(currentUrl: String, current: http.ParsedUrl, location
 		}
 		pi += 1
 	}
-	let baseDir = if lastSlash >= 0 { pathOnly.Slice(0, lastSlash + 1) } else { "/" }
+	let baseDir = if lastSlash >= 0 { pathOnly[0..lastSlash + 1] } else { "/" }
 	let combined = OtlpNormalizePath(baseDir + loc)
 	let parsed = try ParseOtlpUrl(current.scheme + "://" + OtlpUrlAuthority(current) + combined)
 	.Ok(OtlpFormatParsedUrl(parsed))

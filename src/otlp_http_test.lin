@@ -192,50 +192,36 @@ fun TestLiveOtlpCollector(t: ^testing.Test) {
 }
 
 fun RawReadRequest(stream: net.TcpStream) -> String {
-	let buf = box ""
-	var got = false
-	for !got {
-		match OtlpTcpRecvStr(stream, 4096) {
-			.Ok(chunk) => {
-				if chunk.Len() == 0 { break }
-				*buf = *buf + chunk
-				if buf.IndexOf("\r\n\r\n") ?? -1 >= 0 {
-					got = true
-				}
-			}
-			.Err(_) => break
-		}
-	}
-	*buf
+	RawReadRequestWithBody(stream)
 }
 
 fun RawReadRequestWithBody(stream: net.TcpStream) -> String {
-	let buf = box ""
+	var s = stream
+	let buf: List[U8] = []
 	var headEnd: I64 = -1
 	for headEnd < 0 {
-		match OtlpTcpRecvStr(stream, 4096) {
-			.Ok(chunk) => {
-				if chunk.Len() == 0 { break }
-				*buf = *buf + chunk
-				headEnd = buf.IndexOf("\r\n\r\n") ?? -1
-			}
+		let n = match s.Read(buf, 4096) {
+			.Ok(v) => v
 			.Err(_) => break
 		}
+		if n == 0 { break }
+		headEnd = OtlpFindHeaderEndSlice(buf.AsSlice(), 0)
 	}
-	if headEnd < 0 { return *buf }
-	let head = buf.Slice(0, headEnd)
+	if headEnd < 0 {
+		if buf.Len() == 0 { return "" }
+		return String.FromBytes(buf.AsSlice())
+	}
+	let head = OtlpBytesRangeToString(buf, 0, headEnd)
 	let need = TestHeaderContentLength(head)
 	let bodyStart = headEnd + 4
 	for buf.Len() < bodyStart + need {
-		match OtlpTcpRecvStr(stream, 4096) {
-			.Ok(chunk) => {
-				if chunk.Len() == 0 { break }
-				*buf = *buf + chunk
-			}
+		let n = match s.Read(buf, 4096) {
+			.Ok(v) => v
 			.Err(_) => break
 		}
+		if n == 0 { break }
 	}
-	*buf
+	String.FromBytes(buf.AsSlice())
 }
 
 fun TestRequestBody(raw: String) -> String {
@@ -578,7 +564,7 @@ fun TestLoopbackTls13OtlpHttpExport(t: ^testing.Test) {
 			.Ok(v) => v
 			.Err(_) => return false
 		}
-		var buffered = ""
+		let buffered: List[U8] = []
 		var sep: I64 = -1
 		for sep < 0 {
 			let chunk = match s.Read(4096) {
@@ -586,10 +572,10 @@ fun TestLoopbackTls13OtlpHttpExport(t: ^testing.Test) {
 				.Err(_) => return false
 			}
 			if chunk.Len() == 0 { return false }
-			buffered = buffered + OtlpBytesToString(chunk)
-			sep = buffered.IndexOf("\r\n\r\n") ?? -1
+			buffered.AppendSlice(chunk.AsSlice())
+			sep = OtlpFindHeaderEndSlice(buffered.AsSlice(), 0)
 		}
-		var head = buffered.Slice(0, sep)
+		let head = OtlpBytesRangeToString(buffered, 0, sep)
 		let need = TestHeaderContentLength(head)
 		let bodyStart = sep + 4
 		for buffered.Len() < bodyStart + need {
@@ -598,12 +584,12 @@ fun TestLoopbackTls13OtlpHttpExport(t: ^testing.Test) {
 				.Err(_) => return false
 			}
 			if chunk.Len() == 0 { return false }
-			buffered = buffered + OtlpBytesToString(chunk)
+			buffered.AppendSlice(chunk.AsSlice())
 		}
 		let line = TestFirstLine(head)
 		let auth = TestHeaderValue(head, "Authorization")
 		let ct = TestHeaderValue(head, "Content-Type")
-		let body = buffered.Slice(bodyStart, bodyStart + need)
+		let body = OtlpBytesRangeToString(buffered, bodyStart, bodyStart + need)
 		let ok = line.StartsWith("POST /v1/traces HTTP/1.1") && auth == "Bearer tls-secret" && ct == "application/json" && body.Contains("\"resourceSpans\"") && body.Contains("\"tls-span\"")
 		let respBody = "{}"
 		let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " + I64ToString(respBody.Len()) + "\r\nConnection: close\r\n\r\n" + respBody
@@ -1204,4 +1190,155 @@ fun TestPlainHttpHeaderEndCheckedBeforeSizeLimit(t: ^testing.Test) {
 		_ = <-doneCh ?? ""
 		mi += 1
 	}
+}
+
+@Test
+fun TestParseOtlpUrlIpv6AndHostFormatting(t: ^testing.Test) {
+	let u = match ParseOtlpUrl("http://[::1]:4318/v1/traces?x=1") {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("IPv6 URL parse failed: " + e)
+			return
+		}
+	}
+	t.Equal(u.scheme, "http")
+	t.Equal(u.host, "::1")
+	t.Equal(u.port as I64, 4318)
+	t.Equal(u.path, "/v1/traces?x=1")
+	t.Equal(OtlpFormatParsedUrl(u), "http://[::1]:4318/v1/traces?x=1")
+	t.Equal(OtlpOriginKey(u), "http://[::1]:4318")
+	t.Equal(OtlpUrlAuthority(u), "[::1]:4318")
+	let hdrs: Map[String, String] = [:]
+	let req = OtlpHttpRequest{
+		url: "http://[::1]:4318/v1/traces?x=1"
+		headers: hdrs
+		body: "{}"
+		timeoutMs: 1000
+	}
+	let head = FormatOtlpHttp11Head(req, u)
+	t.Assert(head.Contains("Host: [::1]:4318\r\n"), "IPv6 Host header must be bracketed: " + head)
+
+	let uDefault = match ParseOtlpUrl("https://[::1]/v1/traces") {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("IPv6 default-port URL parse failed: " + e)
+			return
+		}
+	}
+	t.Equal(uDefault.host, "::1")
+	t.Equal(uDefault.port as I64, 443)
+	t.Equal(OtlpFormatParsedUrl(uDefault), "https://[::1]/v1/traces")
+	let defReq = OtlpHttpRequest{
+		url: "https://[::1]/v1/traces"
+		headers: hdrs
+		body: ""
+		timeoutMs: 1000
+	}
+	let defHead = FormatOtlpHttp11Head(defReq, uDefault)
+	t.Assert(defHead.Contains("Host: [::1]\r\n"), "default-port IPv6 Host header: " + defHead)
+
+	let badUrls: List[String] = ["http://[::1", "http://[::gg]:80", "http://[127.0.0.1]:80", "http://::1:80", "http://[::1]x", "http://[::1]:", "http://[::1]:99999"]
+	var bi = 0
+	for bi < badUrls.Len() {
+		match ParseOtlpUrl(badUrls[bi]) {
+			.Ok(_) => t.Fail("invalid IPv6 URL must be rejected: " + badUrls[bi])
+			.Err(_) => {}
+		}
+		bi += 1
+	}
+}
+
+@Test
+fun TestLoopbackIpv6OtlpHttpExport(t: ^testing.Test) {
+	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV6(), 0u16)) {
+		.Ok(l) => l
+		.Err(_) => return
+	}
+	let port = listener.Port() as I64
+	let doneCh = Channel[String].New(1)
+	_ = spawn {
+		var srv = match listener.Accept() {
+			.Ok(s) => s
+			.Err(e) => {
+				_ = doneCh <- "accept failed: " + e.message
+				return
+			}
+		}
+		let raw = RawReadRequestWithBody(srv)
+		let line = TestFirstLine(raw)
+		let host = TestHeaderValue(raw, "Host")
+		let ok = line.StartsWith("POST /v1/traces HTTP/1.1") && host == "[::1]:" + I64ToString(port)
+		let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
+		_ = OtlpSendAll(srv, resp)
+		srv.Close()
+		var l = listener
+		l.Close()
+		_ = doneCh <- (if ok { "ok" } else { "unexpected IPv6 request: " + line + " host=" + host })
+	}
+
+	let tp = TracerProvider.New(Resource.New("ipv6-loopback"))
+	let tr = tp.Tracer("ipv6.test")
+	let sp = tr.StartSpan("ipv6-span")
+	sp.End()
+	let exporter = OtlpHttpExporter.New(OtlpExporterConfig.New("http://[::1]:" + I64ToString(port)).WithTimeoutMs(3000))
+	var failure = ""
+	match exporter.FlushTraces(tp) {
+		.Ok(n) => t.Equal(n, 1)
+		.Err(e) => {
+			failure = "IPv6 FlushTraces failed: " + e.Format()
+		}
+	}
+	listener.Close()
+	let result = <-doneCh ?? "missing server result"
+	if failure.Len() > 0 {
+		t.Fail(failure)
+		return
+	}
+	t.Equal(result, "ok")
+}
+
+@Test
+fun TestChunkedResponseManyChunksAndReadCompaction(t: ^testing.Test) {
+	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("listener failed: " + e.message)
+			return
+		}
+	}
+	let port = listener.Port() as I64
+	let doneCh = Channel[String].New(1)
+	_ = spawn {
+		var srv = match listener.Accept() {
+			.Ok(s) => s
+			.Err(e) => {
+				_ = doneCh <- "accept failed: " + e.message
+				return
+			}
+		}
+		_ = RawReadRequestWithBody(srv)
+		_ = OtlpSendAll(srv, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n")
+		let spaces = " ".Repeat(64)
+		var ci = 0
+		for ci < 300 {
+			_ = OtlpSendAll(srv, "40\r\n" + spaces + "\r\n")
+			ci += 1
+		}
+		_ = OtlpSendAll(srv, "2;ext=1\r\n{}\r\n0\r\n\r\n")
+		srv.Close()
+		var l = listener
+		l.Close()
+		_ = doneCh <- "ok"
+	}
+
+	let tp = TracerProvider.New(Resource.New("chunk-compact"))
+	let tr = tp.Tracer("chunk.test")
+	let sp = tr.StartSpan("many-chunks")
+	sp.End()
+	let exporter = OtlpHttpExporter.New(OtlpExporterConfig.New("http://127.0.0.1:" + I64ToString(port)).WithTimeoutMs(5000))
+	match exporter.FlushTraces(tp) {
+		.Ok(n) => t.Equal(n, 1)
+		.Err(e) => t.Fail("many-chunk response failed: " + e.Format())
+	}
+	_ = <-doneCh ?? ""
 }
