@@ -363,7 +363,7 @@ fun FormatOtlpHttp11Head(req: OtlpHttpRequest, u: http.ParsedUrl) -> String {
 	sb.Append(" HTTP/1.1\r\nHost: ")
 	let defaultPort = if u.scheme == "https" { 443 } else { 80 }
 	let bracketedHost = OtlpHostBrackets(u.host)
-	var hostHeader = if u.port as I64 == defaultPort { bracketedHost } else { bracketedHost + ":" + I64ToString(u.port as I64) }
+	var hostHeader = if u.port as I64 == defaultPort { bracketedHost } else { bracketedHost + ":" + (u.port as I64).ToString() }
 	if let .Some(customHost) = OtlpGetHeaderCI(req.headers, "Host") {
 		if customHost.Len() > 0 && !OtlpHasCrlf(customHost) && !customHost.Trim().Contains(" ") {
 			hostHeader = customHost
@@ -499,7 +499,7 @@ fun ExecuteOtlpPlainHttp(req: OtlpHttpRequest, u: http.ParsedUrl) -> http.Respon
 				.Err(e) => return .Err(OtlpError.Transport("http recv failed: " + e))
 			}
 			if got == 0 {
-				return .Err(OtlpError.Transport("truncated HTTP response body: expected " + I64ToString(need) + " bytes, got " + I64ToString(rb.Len())))
+				return .Err(OtlpError.Transport("truncated HTTP response body: expected " + need.ToString() + " bytes, got " + rb.Len().ToString()))
 			}
 			if rb.Len() > MAX_OTLP_RESPONSE_BODY_BYTES + 8192 {
 				return .Err(OtlpError.Parse("HTTP response body exceeds 1 MiB limit"))

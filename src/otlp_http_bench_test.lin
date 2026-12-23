@@ -98,7 +98,7 @@ fun BenchLoopbackSpans(count: I64) -> List[SpanData] {
 		spans.Push(SpanData{
 			context: SpanContext.New(tid, sid, TraceFlags.Sampled(), TraceState.Empty(), false)
 			parentSpanId: SpanId.Zero()
-			name: "POST /v1/orders/" + I64ToString(i)
+			name: "POST /v1/orders/" + i.ToString()
 			kind: SpanKind.Server
 			startTimeUnixNanos: 1710000000000000000
 			endTimeUnixNanos: 1710000000050000000
@@ -136,7 +136,7 @@ fun BenchLoopbackHttpOtlpExport(b: ^testing.Bench) {
 		handled
 	}
 	let spans = BenchLoopbackSpans(16)
-	let exporter = OtlpHttpExporter.New(OtlpExporterConfig.New("http://127.0.0.1:" + I64ToString(port)).WithTimeoutMs(5000))
+	let exporter = OtlpHttpExporter.New(OtlpExporterConfig.New("http://127.0.0.1:" + port.ToString()).WithTimeoutMs(5000))
 	b.Iter(() => {
 		match exporter.ExportSpans(spans) {
 			.Ok(r) => b.Keep(r.status)

@@ -142,20 +142,20 @@ fun ParseOtlpUrl(url: String) -> http.ParsedUrl ! String {
 fun OtlpFormatParsedUrl(u: http.ParsedUrl) -> String {
 	let defaultPort = if u.scheme == "https" { 443 } else { 80 }
 	let hostPart = OtlpHostBrackets(u.host)
-	let authority = if u.port as I64 == defaultPort { hostPart } else { hostPart + ":" + I64ToString(u.port as I64) }
+	let authority = if u.port as I64 == defaultPort { hostPart } else { hostPart + ":" + (u.port as I64).ToString() }
 	u.scheme + "://" + authority + u.path
 }
 
 fun OtlpUrlAuthority(u: http.ParsedUrl) -> String {
-	OtlpHostBrackets(u.host) + ":" + I64ToString(u.port as I64)
+	OtlpHostBrackets(u.host) + ":" + (u.port as I64).ToString()
 }
 
 fun OtlpOriginKey(u: http.ParsedUrl) -> String {
-	u.scheme.ToAsciiLower() + "://" + OtlpHostBrackets(u.host.ToAsciiLower()) + ":" + I64ToString(u.port as I64)
+	u.scheme.ToAsciiLower() + "://" + OtlpHostBrackets(u.host.ToAsciiLower()) + ":" + (u.port as I64).ToString()
 }
 
 fun OtlpUrlVisitKey(u: http.ParsedUrl) -> String {
-	u.scheme.ToAsciiLower() + "://" + OtlpHostBrackets(u.host.ToAsciiLower()) + ":" + I64ToString(u.port as I64) + u.path
+	u.scheme.ToAsciiLower() + "://" + OtlpHostBrackets(u.host.ToAsciiLower()) + ":" + (u.port as I64).ToString() + u.path
 }
 
 fun OtlpListContainsString(xs: List[String], target: String) -> Bool {
@@ -308,7 +308,7 @@ fun ExecuteOtlpHttpWithRedirects(req: OtlpHttpRequest, rootCaPem: String) -> htt
 		if OtlpShouldFollowRedirect(resp.status) {
 			if let .Some(location) = OtlpGetHeaderCI(resp.headers, "Location") {
 				if redirects >= MAX_OTLP_REDIRECTS {
-					return .Err(OtlpError.Parse("redirect: maximum redirects exceeded (" + I64ToString(MAX_OTLP_REDIRECTS) + ")"))
+					return .Err(OtlpError.Parse("redirect: maximum redirects exceeded (" + MAX_OTLP_REDIRECTS.ToString() + ")"))
 				}
 				let nextUrl = match ResolveOtlpRedirectUrl(currentUrl, parsed, location) {
 					.Ok(v) => v

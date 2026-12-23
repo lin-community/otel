@@ -77,7 +77,7 @@ def OtlpError {
 
 	pub fun Format(self) -> String {
 		if self.status > 0 {
-			"otel otlp [" + self.kind.ToString() + " HTTP " + I64ToString(self.status) + "]: " + self.message
+			"otel otlp [" + self.kind.ToString() + " HTTP " + self.status.ToString() + "]: " + self.message
 		} else {
 			"otel otlp [" + self.kind.ToString() + "]: " + self.message
 		}

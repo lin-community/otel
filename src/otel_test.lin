@@ -151,7 +151,7 @@ fun TestW3cTraceparentValidAndInvalidVectors(t: ^testing.Test) {
 	var i = 0
 	for i < invalidVectors.Len() {
 		if let .Ok(_) = ParseTraceparent(invalidVectors[i]) {
-			t.Fail("expected ParseTraceparent to reject invalid vector #" + I64ToString(i) + ": " + invalidVectors[i])
+			t.Fail("expected ParseTraceparent to reject invalid vector #" + i.ToString() + ": " + invalidVectors[i])
 		}
 		i += 1
 	}
@@ -372,7 +372,7 @@ fun TestSamplersAndBatchQueueing(t: ^testing.Test) {
 	let trBatch = tpBatch.Tracer("batch")
 	var k = 0
 	for k < 5 {
-		let sp = trBatch.StartSpan("op-" + I64ToString(k))
+		let sp = trBatch.StartSpan("op-" + k.ToString())
 		sp.End()
 		k += 1
 	}
@@ -911,7 +911,7 @@ fun OptTestSpans(prefix: String, count: I64, res: Resource, scope: Instrumentati
 		out.Push(SpanData{
 			context: ctx
 			parentSpanId: SpanId.Zero()
-			name: prefix + I64ToString(i)
+			name: prefix + i.ToString()
 			kind: SpanKind.Internal
 			startTimeUnixNanos: 1710000000000000000
 			endTimeUnixNanos: 1710000000050000000
@@ -963,7 +963,7 @@ fun TestOptLargeQueueCompactionFifoBackpressureAndRequeue(t: ^testing.Test) {
 	let tr = tp.Tracer("opt.queue.push")
 	var pi = 0
 	for pi < 200 {
-		let sp = tr.StartSpan("n-" + I64ToString(pi))
+		let sp = tr.StartSpan("n-" + pi.ToString())
 		sp.End()
 		pi += 1
 	}
@@ -996,7 +996,7 @@ fun TestOptLargeQueueCompactionFifoBackpressureAndRequeue(t: ^testing.Test) {
 	let tr2 = tp2.Tracer("opt.backpressure")
 	var bi = 0
 	for bi < 50 {
-		let sp = tr2.StartSpan("bp-" + I64ToString(bi))
+		let sp = tr2.StartSpan("bp-" + bi.ToString())
 		sp.End()
 		bi += 1
 	}
@@ -1020,7 +1020,7 @@ fun TestOptLargeQueueCompactionFifoBackpressureAndRequeue(t: ^testing.Test) {
 	let tr3 = tp3.Tracer("opt.requeue.tail")
 	var ti = 0
 	for ti < 2 {
-		let sp = tr3.StartSpan("tail-" + I64ToString(ti))
+		let sp = tr3.StartSpan("tail-" + ti.ToString())
 		sp.End()
 		ti += 1
 	}

@@ -208,7 +208,7 @@ fun ExecuteOtlpHttps(req: OtlpHttpRequest, u: http.ParsedUrl, rootCaPem: String)
 				.Err(e) => return .Err(OtlpError.Transport("https: recv failed: " + e))
 			}
 			if got == 0 {
-				return .Err(OtlpError.Transport("https: truncated HTTP response body: expected " + I64ToString(need) + " bytes, got " + I64ToString(rb.Len())))
+				return .Err(OtlpError.Transport("https: truncated HTTP response body: expected " + need.ToString() + " bytes, got " + rb.Len().ToString()))
 			}
 			if rb.Len() > MAX_OTLP_RESPONSE_BODY_BYTES + 8192 {
 				return .Err(OtlpError.Parse("https: HTTP response body exceeds 1 MiB limit"))

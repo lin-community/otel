@@ -34,7 +34,7 @@ fun BenchEncodeTracesJsonSmallBatch(b: ^testing.Bench) {
 		spans.Push(SpanData{
 			context: SpanContext.New(tid, sid, TraceFlags.Sampled(), TraceState.Empty(), false)
 			parentSpanId: SpanId.Zero()
-			name: "GET /items/" + I64ToString(i)
+			name: "GET /items/" + i.ToString()
 			kind: SpanKind.Server
 			startTimeUnixNanos: 1710000000000000000
 			endTimeUnixNanos: 1710000000050000000
@@ -70,7 +70,7 @@ fun BenchMakeQueueSpans(count: I64) -> List[SpanData] {
 		out.Push(SpanData{
 			context: SpanContext.New(tid, sid, TraceFlags.Sampled(), TraceState.Empty(), false)
 			parentSpanId: SpanId.Zero()
-			name: "op-" + I64ToString(i)
+			name: "op-" + i.ToString()
 			kind: SpanKind.Internal
 			startTimeUnixNanos: 1710000000000000000
 			endTimeUnixNanos: 1710000000050000000
