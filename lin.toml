@@ -1,6 +1,6 @@
 [package]
 name = "otel"
-version = "0.1.7"
+version = "0.2.0"
 lin = ">=0.21.0"
 entry = "src"
 description = "Pure-Lin OpenTelemetry SDK (W3C Trace Context, Tracing, Metrics) and OTLP/HTTP JSON v1.3 exporter."
@@ -8,4 +8,4 @@ description_zh = "纯 Lin OpenTelemetry SDK（W3C Trace Context、链路追踪 T
 license = "Apache-2.0"
 
 [dependencies]
-"lin-community/tls" = ">=0.2.0"
+"lin-community/tls" = ">=0.3.6"

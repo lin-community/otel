@@ -1,0 +1,335 @@
+//! OpenTelemetry `TracerProvider` for configuring resources, sampling, span buffering, and batch flushing.
+
+struct TracerProviderInner {
+	resource: Resource
+	sampler: Sampler
+	pending: List[SpanData]
+	pendingHead: I64
+	maxBatchSize: I64
+	maxQueueSize: I64
+	droppedCount: I64
+	memoryExporter: ?MemorySpanExporter
+	shutdown: Bool
+}
+
+/// Configures tracing resources, sampling, span buffering, and batch flushing.
+pub struct TracerProvider {
+	mu: Mutex[TracerProviderInner]
+}
+
+def TracerProvider {
+	/// Creates a `TracerProvider` with `AlwaysOn` sampling, `maxBatchSize=512`, and `maxQueueSize=2048`.
+	pub fun New(resource: Resource) -> TracerProvider {
+		let empty: List[SpanData] = []
+		TracerProvider{
+			mu: Mutex[TracerProviderInner].New(TracerProviderInner{
+				resource: resource
+				sampler: Sampler.AlwaysOn
+				pending: empty
+				pendingHead: 0
+				maxBatchSize: DEFAULT_MAX_BATCH_SIZE
+				maxQueueSize: DEFAULT_MAX_QUEUE_SIZE
+				droppedCount: 0
+				memoryExporter: .None
+				shutdown: false
+			})
+		}
+	}
+
+	/// Configures the `Sampler` used for newly started spans.
+	///
+	/// Note: unlike `Resource`/`OtlpExporterConfig` `With*` methods (which return new values),
+	/// `TracerProvider` is a shared handle; this mutates the provider in place and returns `self`.
+
+	pub fun WithSampler(self, sampler: Sampler) -> TracerProvider {
+		self.mu.With((st) => {
+			var cur = *st
+			cur.sampler = sampler
+			*st = cur
+		})
+		self
+	}
+
+	/// Attaches a `MemorySpanExporter` that receives every sampled span immediately on `Span.End()`.
+
+	pub fun WithMemoryExporter(self, exporter: MemorySpanExporter) -> TracerProvider {
+		self.mu.With((st) => {
+			var cur = *st
+			cur.memoryExporter = .Some(exporter)
+			*st = cur
+		})
+		self
+	}
+
+	/// Sets the maximum batch size used by `FlushWith` and OTLP batch flushes.
+	/// Mutates this shared provider in place and returns `self` (see `WithSampler`).
+
+	pub fun WithMaxBatchSize(self, maxBatchSize: I64) -> TracerProvider {
+		let effective = if maxBatchSize < 1 { 1 } else { maxBatchSize }
+		self.mu.With((st) => {
+			var cur = *st
+			cur.maxBatchSize = effective
+			*st = cur
+		})
+		self
+	}
+
+	/// Sets the maximum number of completed spans queued in memory before new spans are dropped.
+	/// Mutates this shared provider in place and returns `self` (see `WithSampler`).
+
+	pub fun WithMaxQueueSize(self, maxQueueSize: I64) -> TracerProvider {
+		let effective = if maxQueueSize < 1 { 1 } else { maxQueueSize }
+		self.mu.With((st) => {
+			var cur = *st
+			cur.maxQueueSize = effective
+			*st = cur
+		})
+		self
+	}
+
+	/// Returns the `Resource` associated with this provider.
+
+	pub fun Resource(self) -> Resource {
+		let out = box ResourceSlot{ val: Resource.Empty() }
+		self.mu.With((st) => {
+			out.val = st.resource
+		})
+		out.val
+	}
+
+	/// Returns the configured `Sampler`.
+
+	pub fun Sampler(self) -> Sampler {
+		let out = box SamplerSlot{ val: Sampler.AlwaysOn }
+		self.mu.With((st) => {
+			out.val = st.sampler
+		})
+		out.val
+	}
+
+	/// Returns the configured `maxBatchSize`.
+
+	pub fun MaxBatchSize(self) -> I64 {
+		let out = box TraceI64Slot{ val: DEFAULT_MAX_BATCH_SIZE }
+		self.mu.With((st) => {
+			out.val = st.maxBatchSize
+		})
+		out.val
+	}
+
+	/// Returns `true` if `Shutdown()` has been called.
+
+	pub fun IsShutdown(self) -> Bool {
+		let out = box TraceBoolSlot{ val: false }
+		self.mu.With((st) => {
+			out.val = st.shutdown
+		})
+		out.val
+	}
+
+	/// Returns the number of completed spans currently queued for export.
+
+	pub fun PendingCount(self) -> I64 {
+		let out = box TraceI64Slot{ val: 0 }
+		self.mu.With((st) => {
+			let n = st.pending.Len() - st.pendingHead
+			out.val = if n > 0 { n } else { 0 }
+		})
+		out.val
+	}
+
+	/// Returns the number of spans dropped due to queue overflow.
+
+	pub fun DroppedCount(self) -> I64 {
+		let out = box TraceI64Slot{ val: 0 }
+		self.mu.With((st) => {
+			out.val = st.droppedCount
+		})
+		out.val
+	}
+
+	/// Creates a `Tracer` for instrumentation scope `name` (empty version).
+
+	pub fun Tracer(self, name: String) -> Tracer {
+		self.TracerWithVersion(name, "")
+	}
+
+	/// Creates a `Tracer` for instrumentation scope `(name, version)`.
+
+	pub fun TracerWithVersion(self, name: String, version: String) -> Tracer {
+		Tracer{ provider: self; scope: InstrumentationScope.New(name, version) }
+	}
+
+	/// Internal hook invoked when a sampled span ends.
+
+	fun OnSpanEnd(self, data: SpanData) {
+		var sink: ?MemorySpanExporter = .None
+		let memOut = box MemoryExporterOptSlot{ val: .None }
+		self.mu.With((st) => {
+			if st.shutdown {
+				var cur = *st
+				cur.droppedCount += 1
+				*st = cur
+				return
+			}
+			match st.memoryExporter {
+				.Some(exp) => {
+					memOut.val = .Some(exp)
+				}
+				.None => {
+					var cur = *st
+					let queued = cur.pending.Len() - cur.pendingHead
+					if queued < cur.maxQueueSize {
+						cur.pending.Push(data)
+					} else {
+						cur.droppedCount += 1
+					}
+					*st = cur
+				}
+			}
+		})
+		sink = memOut.val
+		if let .Some(exp) = sink {
+			exp.Export([data])
+		}
+	}
+
+	/// Drains up to `maxCount` spans from the pending queue in FIFO order.
+
+	pub fun DrainBatch(self, maxCount: I64) -> List[SpanData] {
+		let empty: List[SpanData] = []
+		if maxCount <= 0 { return empty }
+		let out = box SpanDataListSlot{ val: empty }
+		self.mu.With((st) => {
+			var cur = *st
+			let total = cur.pending.Len() - cur.pendingHead
+			if total <= 0 { return }
+			let take = if maxCount < total { maxCount } else { total }
+			let start = cur.pendingHead
+			let end = start + take
+			let batch: List[SpanData] = List[SpanData].WithCapacity(take)
+			batch.AppendSlice(cur.pending[start..end])
+			cur.pendingHead = end
+			if cur.pendingHead >= cur.pending.Len() {
+				cur.pending = []
+				cur.pendingHead = 0
+			} else if cur.pendingHead * 2 >= cur.pending.Len() {
+				let remaining = cur.pending.Len() - cur.pendingHead
+				let compacted: List[SpanData] = List[SpanData].WithCapacity(remaining)
+				compacted.AppendSlice(cur.pending[cur.pendingHead..cur.pending.Len()])
+				cur.pending = compacted
+				cur.pendingHead = 0
+			}
+			*st = cur
+			out.val = batch
+		})
+		out.val
+	}
+
+	/// Drains all currently queued spans in FIFO order.
+
+	pub fun DrainAll(self) -> List[SpanData] {
+		let empty: List[SpanData] = []
+		let out = box SpanDataListSlot{ val: empty }
+		self.mu.With((st) => {
+			var cur = *st
+			let total = cur.pending.Len() - cur.pendingHead
+			if total <= 0 {
+				cur.pending = []
+				cur.pendingHead = 0
+				*st = cur
+				return
+			}
+			if cur.pendingHead == 0 {
+				out.val = cur.pending
+			} else {
+				let all: List[SpanData] = List[SpanData].WithCapacity(total)
+				all.AppendSlice(cur.pending[cur.pendingHead..cur.pending.Len()])
+				out.val = all
+			}
+			cur.pending = []
+			cur.pendingHead = 0
+			*st = cur
+		})
+		out.val
+	}
+
+	/// Puts a failed export batch back at the front of the pending queue (dropping overflow).
+
+	pub fun RequeueBatch(self, batch: List[SpanData]) {
+		if batch.Len() == 0 { return }
+		self.mu.With((st) => {
+			var cur = *st
+			if cur.shutdown {
+				cur.droppedCount += batch.Len()
+				*st = cur
+				return
+			}
+			var pendingLen = cur.pending.Len() - cur.pendingHead
+			if pendingLen < 0 {
+				pendingLen = 0
+			}
+			let total = batch.Len() + pendingLen
+			let keep = if total > cur.maxQueueSize { cur.maxQueueSize } else { total }
+			if total > cur.maxQueueSize {
+				cur.droppedCount += total - cur.maxQueueSize
+			}
+			let merged: List[SpanData] = List[SpanData].WithCapacity(keep)
+			let batchKeep = if batch.Len() < keep { batch.Len() } else { keep }
+			if batchKeep > 0 {
+				merged.AppendSlice(batch[0..batchKeep])
+			}
+			let pendingKeep = keep - batchKeep
+			if pendingKeep > 0 {
+				let pStart = cur.pendingHead
+				merged.AppendSlice(cur.pending[pStart..pStart + pendingKeep])
+			}
+			cur.pending = merged
+			cur.pendingHead = 0
+			*st = cur
+		})
+	}
+
+	/// Flushes all pending spans in batches of `maxBatchSize` using `exportFn`.
+	/// Returns total number of spans exported; stops on the first exporter error and requeues the failed batch.
+	/// After `Shutdown()` this is a no-op returning `0`.
+
+	pub fun FlushWith(self, exportFn: (List[SpanData]) -> Unit ! String) -> I64 ! OtelError {
+		if self.IsShutdown() { return .Ok(0) }
+		let batchSize = self.MaxBatchSize()
+		var exported: I64 = 0
+		for {
+			let batch = self.DrainBatch(batchSize)
+			if batch.Len() == 0 { break }
+			match exportFn(batch) {
+				.Ok(_) => {
+					exported += batch.Len()
+				}
+				.Err(e) => {
+					self.RequeueBatch(batch)
+					return .Err(OtelError.New(.Internal, e))
+				}
+			}
+		}
+		.Ok(exported)
+	}
+
+	/// Marks the provider as shut down; pending spans are counted as dropped and subsequent
+	/// ended spans or flushes are not exported.
+
+	pub fun Shutdown(self) {
+		self.mu.With((st) => {
+			var cur = *st
+			cur.shutdown = true
+			let queued = cur.pending.Len() - cur.pendingHead
+			cur.droppedCount += if queued > 0 { queued } else { 0 }
+			cur.pending = []
+			cur.pendingHead = 0
+			*st = cur
+		})
+	}
+}
+
+struct MemoryExporterOptSlot {
+	val: ?MemorySpanExporter
+}

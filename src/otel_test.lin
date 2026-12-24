@@ -55,7 +55,7 @@ fun TestTraceIdAndSpanId(t: ^testing.Test) {
 	let tid = match TraceId.FromHex("4bf92f3577b34da6a3ce929d0e0e4736") {
 		.Ok(v) => v
 		.Err(e) => {
-			t.Fail("TraceId.FromHex failed: " + e)
+			t.Fail("TraceId.FromHex failed: " + e.ToString())
 			return
 		}
 	}
@@ -67,13 +67,13 @@ fun TestTraceIdAndSpanId(t: ^testing.Test) {
 	t.Equal(tBytes[15] as I64, 0x36)
 	match TraceId.FromBytes(tBytes) {
 		.Ok(tid2) => t.Assert(tid == tid2, "TraceId bytes roundtrip")
-		.Err(e) => t.Fail("TraceId.FromBytes failed: " + e)
+		.Err(e) => t.Fail("TraceId.FromBytes failed: " + e.ToString())
 	}
 
 	let sid = match SpanId.FromHex("00f067aa0ba902b7") {
 		.Ok(v) => v
 		.Err(e) => {
-			t.Fail("SpanId.FromHex failed: " + e)
+			t.Fail("SpanId.FromHex failed: " + e.ToString())
 			return
 		}
 	}
@@ -86,7 +86,7 @@ fun TestTraceIdAndSpanId(t: ^testing.Test) {
 	t.Equal(sBytes[7] as I64, 0xb7)
 	match SpanId.FromBytes(sBytes) {
 		.Ok(sid2) => t.Assert(sid == sid2, "SpanId bytes roundtrip")
-		.Err(e) => t.Fail("SpanId.FromBytes failed: " + e)
+		.Err(e) => t.Fail("SpanId.FromBytes failed: " + e.ToString())
 	}
 
 	// CSPRNG generation produces valid unique IDs
@@ -114,7 +114,7 @@ fun TestW3cTraceparentValidAndInvalidVectors(t: ^testing.Test) {
 			t.Equal(ctx.traceFlags.ToHex(), "01")
 			t.Equal(FormatTraceparent(ctx), validSampled)
 		}
-		.Err(e) => t.Fail("ParseTraceparent failed: " + e)
+		.Err(e) => t.Fail("ParseTraceparent failed: " + e.ToString())
 	}
 
 	// Unsampled + unknown higher flag bits preserved
@@ -124,7 +124,7 @@ fun TestW3cTraceparentValidAndInvalidVectors(t: ^testing.Test) {
 			t.Equal(ctx.traceFlags.ToHex(), "fe")
 			t.Equal(ctx.traceFlags.WithSampled(true).ToHex(), "ff")
 		}
-		.Err(e) => t.Fail("ParseTraceparent(0xfe) failed: " + e)
+		.Err(e) => t.Fail("ParseTraceparent(0xfe) failed: " + e.ToString())
 	}
 
 	// Leading & trailing HTTP OWS (space/tab) allowed per RFC 7230 & W3C test suite
@@ -133,7 +133,7 @@ fun TestW3cTraceparentValidAndInvalidVectors(t: ^testing.Test) {
 			t.Assert(ctx.IsValid(), "OWS-trimmed traceparent should parse")
 			t.Assert(!ctx.IsSampled(), "unsampled")
 		}
-		.Err(e) => t.Fail("OWS traceparent failed: " + e)
+		.Err(e) => t.Fail("OWS traceparent failed: " + e.ToString())
 	}
 
 	// Forward-compatible future version (01..fe) with trailing fields
@@ -143,7 +143,7 @@ fun TestW3cTraceparentValidAndInvalidVectors(t: ^testing.Test) {
 			t.Equal(ctx.traceId.ToHex(), "4bf92f3577b34da6a3ce929d0e0e4736")
 			t.Equal(ctx.spanId.ToHex(), "00f067aa0ba902b7")
 		}
-		.Err(e) => t.Fail("future version traceparent failed: " + e)
+		.Err(e) => t.Fail("future version traceparent failed: " + e.ToString())
 	}
 
 	// Official W3C invalid vectors
@@ -164,7 +164,7 @@ fun TestW3cTraceStateAndHeaderPropagation(t: ^testing.Test) {
 	let ts = match TraceState.Parse(raw) {
 		.Ok(v) => v
 		.Err(e) => {
-			t.Fail("TraceState.Parse failed: " + e)
+			t.Fail("TraceState.Parse failed: " + e.ToString())
 			return
 		}
 	}
@@ -177,7 +177,7 @@ fun TestW3cTraceStateAndHeaderPropagation(t: ^testing.Test) {
 	let ts2 = match ts.Set("congo", "updated") {
 		.Ok(v) => v
 		.Err(e) => {
-			t.Fail("TraceState.Set failed: " + e)
+			t.Fail("TraceState.Set failed: " + e.ToString())
 			return
 		}
 	}
@@ -398,7 +398,7 @@ fun TestSamplersAndBatchQueueing(t: ^testing.Test) {
 			t.Equal(seenNames[0], "op-0")
 			t.Equal(seenNames[2], "op-2")
 		}
-		.Err(e) => t.Fail("FlushWith failed: " + e)
+		.Err(e) => t.Fail("FlushWith failed: " + e.ToString())
 	}
 }
 
@@ -590,7 +590,7 @@ fun TestP0ParentBasedSamplingAndShutdownFlushSemantics(t: ^testing.Test) {
 		.Err("export failed")
 	}) {
 		.Ok(_) => t.Fail("expected FlushWith error")
-		.Err(e) => t.Equal(e, "export failed")
+		.Err(e) => t.Equal(e.message, "export failed")
 	}
 	t.Equal(tp2.PendingCount(), 2)
 	t.Equal(tp2.DroppedCount(), 0)
@@ -600,7 +600,7 @@ fun TestP0ParentBasedSamplingAndShutdownFlushSemantics(t: ^testing.Test) {
 		.Ok(.())
 	}) {
 		.Ok(n) => t.Equal(n, 2)
-		.Err(e) => t.Fail("FlushWith retry failed: " + e)
+		.Err(e) => t.Fail("FlushWith retry failed: " + e.ToString())
 	}
 	t.Equal(*exportedCount, 2)
 	t.Equal(tp2.PendingCount(), 0)
@@ -625,7 +625,7 @@ fun TestP0ParentBasedSamplingAndShutdownFlushSemantics(t: ^testing.Test) {
 		.Ok(.())
 	}) {
 		.Ok(n) => t.Equal(n, 0)
-		.Err(e) => t.Fail("FlushWith after Shutdown should be no-op: " + e)
+		.Err(e) => t.Fail("FlushWith after Shutdown should be no-op: " + e.ToString())
 	}
 	t.Assert(!(*called), "FlushWith after Shutdown must not invoke exporter")
 }
@@ -1061,7 +1061,7 @@ fun TestOptLargeQueueCompactionFifoBackpressureAndRequeue(t: ^testing.Test) {
 		.Ok(.())
 	}) {
 		.Ok(_) => t.Fail("expected FlushWith error on second batch")
-		.Err(e) => t.Equal(e, "fail-second")
+		.Err(e) => t.Equal(e.message, "fail-second")
 	}
 	t.Equal(calls.val, 2)
 	t.Equal(firstLen.val, 64)
@@ -1073,7 +1073,7 @@ fun TestOptLargeQueueCompactionFifoBackpressureAndRequeue(t: ^testing.Test) {
 		.Ok(.())
 	}) {
 		.Ok(n) => t.Equal(n, 136)
-		.Err(e) => t.Fail("retry FlushWith failed: " + e)
+		.Err(e) => t.Fail("retry FlushWith failed: " + e.ToString())
 	}
 	let retrySpans = retryMem.Spans()
 	t.Equal(retrySpans.Len(), 136)

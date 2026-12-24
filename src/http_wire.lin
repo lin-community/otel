@@ -152,15 +152,17 @@ pub fun OtlpHasCrlf(s: String) -> Bool {
 }
 
 /// Validates an HTTP header name/value pair, rejecting CR/LF injection and empty names.
-pub fun OtlpValidateHeader(key: String, value: String) -> Unit ! String {
-	if key.Len() == 0 { return .Err("OTLP header name must not be empty") }
+pub fun OtlpValidateHeader(key: String, value: String) -> Unit ! OtelError {
+	if key.Len() == 0 {
+		return .Err(OtelError.New(.InvalidConfig, "OTLP header name must not be empty"))
+	}
 	if OtlpHasCrlf(key) || OtlpHasCrlf(value) {
-		return .Err("OTLP header contains CR/LF characters")
+		return .Err(OtelError.New(.InvalidConfig, "OTLP header contains CR/LF characters"))
 	}
 	.Ok(.())
 }
 
-fun OtlpValidateHeaders(hdrs: Map[String, String]) -> Unit ! String {
+fun OtlpValidateHeaders(hdrs: Map[String, String]) -> Unit ! OtelError {
 	for k, v in hdrs {
 		try OtlpValidateHeader(k, v)
 	}

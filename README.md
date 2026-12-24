@@ -4,7 +4,8 @@ Pure-Lin OpenTelemetry SDK (W3C Trace Context, Tracing, Metrics) and OTLP/HTTP J
 
 ## Features
 
-- **100% Pure Lin (`[pure]`)**: No `std.ffi`, `@Extern`, or `@Link` anywhere in the package (only the pure-Lin `lin-community/tls` dependency for HTTPS). Core W3C Trace Context, Tracing SDK, Metrics SDK, and OTLP/HTTP JSON v1.3 encoders are target-independent.
+- **100% Pure Lin (`[pure]`)**: No `std.ffi`, `@Extern`, or `@Link` anywhere in the package (only the pure-Lin `lin-community/tls >=0.3.6` dependency for HTTPS). Core W3C Trace Context, Tracing SDK, Metrics SDK, structured `OtelError`/`OtelErrorKind`, and OTLP/HTTP JSON v1.3 encoders are target-independent.
+- **Structured Errors (`OtelError` / `OtelErrorKind`)**: Core fallible APIs (`TraceId.From*`, `SpanId.From*`, `TraceState.Parse`/`Set`, `ParseTraceparent`, `OtlpValidateHeader`, `TracerProvider.FlushWith`) return structured `OtelError` (`InvalidInput`, `InvalidConfig`, `Parse`, `LimitExceeded`, `Internal`) implementing `Eq` and `ToString`.
 - **W3C Trace Context Level 1 (`traceparent` & `tracestate`)**:
   - `TraceId` (16-byte / 32-char lowercase hex, rejects all-zero, CSPRNG via `std.rand`)
   - `SpanId` (8-byte / 16-char lowercase hex, rejects all-zero, CSPRNG via `std.rand`)
@@ -34,7 +35,7 @@ Pure-Lin OpenTelemetry SDK (W3C Trace Context, Tracing, Metrics) and OTLP/HTTP J
 
 ```toml
 [dependencies]
-"lin-community/otel" = "0.1.6"
+"lin-community/otel" = "0.2.0"
 ```
 
 ```bash

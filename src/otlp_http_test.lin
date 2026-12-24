@@ -309,7 +309,8 @@ fun TestP0HeaderInjectionRejected(t: ^testing.Test) {
 		t.Fail("expected CR/LF header name to be rejected")
 	}
 	if let .Err(e) = OtlpValidateHeader("", "v") {
-		t.Assert(e.Contains("empty"), "empty header name error: " + e)
+		t.Assert(e.kind == OtelErrorKind.InvalidConfig, "expected InvalidConfig kind")
+		t.Assert(e.message.Contains("empty"), "empty header name error: " + e.ToString())
 	}
 
 	// End-to-end: exporter with CR/LF header returns InvalidConfig before sending.
@@ -536,10 +537,10 @@ fun TestHeaderContentLength(raw: String) -> I64 {
 
 @Test
 fun TestLoopbackTls13OtlpHttpExport(t: ^testing.Test) {
-	var srvCfg = match tls.TlsServerConfig.SelfSignedEd25519("localhost", ["localhost"], ["127.0.0.1"]) {
+	var srvCfg = match tls.TlsServerConfig.SelfSignedEd25519Typed("localhost", ["localhost"], ["127.0.0.1"]) {
 		.Ok(c) => c
 		.Err(e) => {
-			t.Fail("SelfSignedEd25519 failed: " + e)
+			t.Fail("SelfSignedEd25519 failed: " + e.ToString())
 			return
 		}
 	}
@@ -560,14 +561,14 @@ fun TestLoopbackTls13OtlpHttpExport(t: ^testing.Test) {
 			.Ok(s) => s
 			.Err(_) => return false
 		}
-		var s = match tls.TlsServer.Accept(tcp, srvCfg) {
+		var s = match tls.TlsServer.AcceptTyped(tcp, srvCfg) {
 			.Ok(v) => v
 			.Err(_) => return false
 		}
 		let buffered: List[U8] = []
 		var sep: I64 = -1
 		for sep < 0 {
-			let chunk = match s.Read(4096) {
+			let chunk = match s.ReadTyped(4096) {
 				.Ok(c) => c
 				.Err(_) => return false
 			}
@@ -579,7 +580,7 @@ fun TestLoopbackTls13OtlpHttpExport(t: ^testing.Test) {
 		let need = TestHeaderContentLength(head)
 		let bodyStart = sep + 4
 		for buffered.Len() < bodyStart + need {
-			let chunk = match s.Read(4096) {
+			let chunk = match s.ReadTyped(4096) {
 				.Ok(c) => c
 				.Err(_) => return false
 			}
@@ -593,7 +594,7 @@ fun TestLoopbackTls13OtlpHttpExport(t: ^testing.Test) {
 		let ok = line.StartsWith("POST /v1/traces HTTP/1.1") && auth == "Bearer tls-secret" && ct == "application/json" && body.Contains("\"resourceSpans\"") && body.Contains("\"tls-span\"")
 		let respBody = "{}"
 		let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " + respBody.Len().ToString() + "\r\nConnection: close\r\n\r\n" + respBody
-		_ = s.WriteString(resp)
+		_ = s.WriteStringTyped(resp)
 		s.Close()
 		ok
 	}

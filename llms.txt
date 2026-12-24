@@ -46,9 +46,9 @@ OpenTelemetry typed attributes (`AttrValue`, `Attribute`), `Resource`, and `Inst
 - `pub fun ResetRandomFallbackCount()` — Resets the fallback counter returned by `RandomFallbackCount()`.
 - `pub struct TraceId { /* private fields */ }` — 128-bit W3C / OpenTelemetry Trace ID stored in big-endian `(hi, lo)` order.
 - `pub fun TraceId.Zero() -> TraceId` — Returns the invalid all-zero `TraceId`.
-- `pub fun TraceId.FromU64Pair(hi: U64, lo: U64) -> Result[TraceId,String]` — Constructs a `TraceId` from two big-endian 64-bit halves, rejecting all-zero.
-- `pub fun TraceId.FromHex(hex: String) -> Result[TraceId,String]` — Parses a 32-character lowercase hex string into a `TraceId`, rejecting invalid hex or all-zero.
-- `pub fun TraceId.FromBytes(bytes: List[U8]) -> Result[TraceId,String]` — Constructs a `TraceId` from 16 big-endian bytes, rejecting wrong length or all-zero.
+- `pub fun TraceId.FromU64Pair(hi: U64, lo: U64) -> Result[TraceId,OtelError]` — Constructs a `TraceId` from two big-endian 64-bit halves, rejecting all-zero.
+- `pub fun TraceId.FromHex(hex: String) -> Result[TraceId,OtelError]` — Parses a 32-character lowercase hex string into a `TraceId`, rejecting invalid hex or all-zero.
+- `pub fun TraceId.FromBytes(bytes: List[U8]) -> Result[TraceId,OtelError]` — Constructs a `TraceId` from 16 big-endian bytes, rejecting wrong length or all-zero.
 - `pub fun TraceId.Random() -> TraceId` — Generates a new cryptographically random non-zero `TraceId` via `std.rand`.
 - `pub fun TraceId.IsValid(self) -> Bool` — Returns `true` if this `TraceId` is non-zero.
 - `pub fun TraceId.HighU64(self) -> U64` — Returns the upper 64 bits (big-endian).
@@ -59,9 +59,9 @@ OpenTelemetry typed attributes (`AttrValue`, `Attribute`), `Resource`, and `Inst
 - `pub fun TraceId.ToString(self) -> String`
 - `pub struct SpanId { /* private fields */ }` — 64-bit W3C / OpenTelemetry Span ID.
 - `pub fun SpanId.Zero() -> SpanId` — Returns the invalid all-zero `SpanId`.
-- `pub fun SpanId.FromU64(v: U64) -> Result[SpanId,String]` — Constructs a `SpanId` from a non-zero `U64`.
-- `pub fun SpanId.FromHex(hex: String) -> Result[SpanId,String]` — Parses a 16-character lowercase hex string into a `SpanId`, rejecting invalid hex or all-zero.
-- `pub fun SpanId.FromBytes(bytes: List[U8]) -> Result[SpanId,String]` — Constructs a `SpanId` from 8 big-endian bytes, rejecting wrong length or all-zero.
+- `pub fun SpanId.FromU64(v: U64) -> Result[SpanId,OtelError]` — Constructs a `SpanId` from a non-zero `U64`.
+- `pub fun SpanId.FromHex(hex: String) -> Result[SpanId,OtelError]` — Parses a 16-character lowercase hex string into a `SpanId`, rejecting invalid hex or all-zero.
+- `pub fun SpanId.FromBytes(bytes: List[U8]) -> Result[SpanId,OtelError]` — Constructs a `SpanId` from 8 big-endian bytes, rejecting wrong length or all-zero.
 - `pub fun SpanId.Random() -> SpanId` — Generates a new cryptographically random non-zero `SpanId` via `std.rand`.
 - `pub fun SpanId.IsValid(self) -> Bool` — Returns `true` if this `SpanId` is non-zero.
 - `pub fun SpanId.AsU64(self) -> U64` — Returns the raw big-endian 64-bit value.
@@ -78,61 +78,15 @@ OpenTelemetry typed attributes (`AttrValue`, `Attribute`), `Resource`, and `Inst
 - `pub fun TraceFlags.ToHex(self) -> String` — Returns the 2-character lowercase hex representation.
 - `pub fun TraceFlags.Eq(self, other: TraceFlags) -> Bool`
 - `pub fun TraceFlags.ToString(self) -> String`
-- `pub struct TraceStateEntry { pub key: String pub value: String }` — A single `key=value` entry in W3C `tracestate`.
-- `pub fun TraceStateEntry.Eq(self, other: TraceStateEntry) -> Bool`
-- `pub fun ValidateTraceStateKey(key: String) -> Bool` — Validates a W3C `tracestate` key (simple key or `tenant@system` multi-tenant key).
-- `pub fun ValidateTraceStateValue(val: String) -> Bool` — Validates a W3C `tracestate` value (`0*255(chr) nblk-chr`, excluding `,` and `=`).
-- `pub struct TraceState { /* private fields */ }` — A single `key=value` entry in W3C `tracestate`.
-- `pub fun TraceState.Empty() -> TraceState` — Returns an empty `TraceState`.
-- `pub fun TraceState.Parse(header: String) -> Result[TraceState,String]` — Parses a W3C `tracestate` HTTP header value with strict key, value, duplicate, and size validation.
-- `pub fun TraceState.Len(self) -> I64` — Returns the number of entries in this `TraceState`.
-- `pub fun TraceState.IsEmpty(self) -> Bool` — Returns `true` if this `TraceState` has no entries.
-- `pub fun TraceState.Entries(self) -> List[TraceStateEntry]` — Returns a copy of the ordered `TraceStateEntry` list.
-- `pub fun TraceState.Get(self, key: String) -> Option[String]` — Looks up a key in this `TraceState`.
-- `pub fun TraceState.Set(self, key: String, value: String) -> Result[TraceState,String]` — Returns a new `TraceState` with `(key, value)` inserted at the front (updating and repositioning if present).
-- `pub fun TraceState.Delete(self, key: String) -> TraceState` — Returns a new `TraceState` with `key` removed (if present).
-- `pub fun TraceState.Format(self) -> String` — Formats this `TraceState` as a W3C `tracestate` HTTP header string.
-- `pub fun TraceState.Eq(self, other: TraceState) -> Bool`
-- `pub fun TraceState.ToString(self) -> String`
-- `pub struct SpanContext { pub traceId: TraceId pub spanId: SpanId pub traceFlags: TraceFlags pub traceState: TraceState pub isRemote: Bool }` — Immutable identifying portion of a `Span` propagated across process boundaries.
-- `pub fun SpanContext.Empty() -> SpanContext` — Returns an invalid empty `SpanContext`.
-- `pub fun SpanContext.New(traceId: TraceId, spanId: SpanId, traceFlags: TraceFlags, traceState: TraceState, isRemote: Bool) -> SpanContext` — Constructs a `SpanContext` with explicit fields.
-- `pub fun SpanContext.IsValid(self) -> Bool` — Returns `true` if both `traceId` and `spanId` are valid (non-zero).
-- `pub fun SpanContext.IsSampled(self) -> Bool` — Returns `true` if the sampled trace flag is set.
-- `pub fun SpanContext.IsRemote(self) -> Bool` — Returns `true` if this context was extracted from a remote parent.
-- `pub fun SpanContext.WithTraceState(self, ts: TraceState) -> SpanContext` — Returns a copy of this `SpanContext` with updated `TraceState`.
-- `pub fun SpanContext.Eq(self, other: SpanContext) -> Bool`
-- `pub fun ParseTraceparent(header: String) -> Result[SpanContext,String]` — Parses a W3C Trace Context Level 1 `traceparent` header into a remote `SpanContext`.
-- `pub fun FormatTraceparent(ctx: SpanContext) -> String` — Formats a `SpanContext` as a W3C Trace Context version `00` `traceparent` header value.
-- `pub fun InjectHeaders(ctx: SpanContext, headers: Map[String,String])` — Injects W3C `traceparent` (and `tracestate` if non-empty) headers into `headers` when `ctx` is valid.
-- `pub fun ExtractHeaders(headers: Map[String,String]) -> SpanContext` — Extracts a remote `SpanContext` from HTTP headers using case-insensitive lookup for
+- `pub enum OtelErrorKind { InvalidInput InvalidConfig Parse LimitExceeded Internal }` — Category of a core OpenTelemetry SDK error.
+- `pub fun OtelErrorKind.Eq(self, other: OtelErrorKind) -> Bool`
+- `pub fun OtelErrorKind.ToString(self) -> String`
+- `pub struct OtelError { pub kind: OtelErrorKind pub message: String }` — Structured error returned by fallible OpenTelemetry SDK APIs.
+- `pub fun OtelError.New(kind: OtelErrorKind, message: String) -> OtelError` — Constructs a new `OtelError` with the given kind and diagnostic message.
+- `pub fun OtelError.Eq(self, other: OtelError) -> Bool`
+- `pub fun OtelError.ToString(self) -> String`
 - `pub fun OtlpHasCrlf(s: String) -> Bool` — Returns `true` if `s` contains CR or LF bytes (header injection guard).
-- `pub fun OtlpValidateHeader(key: String, value: String) -> Result[Unit,String]` — Validates an HTTP header name/value pair, rejecting CR/LF injection and empty names.
-- `pub fun DefaultHistogramBounds() -> List[F64]` — Returns the standard OpenTelemetry explicit histogram bucket boundaries
-- `pub struct NumberDataPoint { pub attributes: List[Attribute] pub startTimeUnixNanos: I64 pub timeUnixNanos: I64 pub value: F64 }` — Scalar floating-point data point for `Counter`, `UpDownCounter`, or `Gauge`.
-- `pub struct HistogramDataPoint { pub attributes: List[Attribute] pub startTimeUnixNanos: I64 pub timeUnixNanos: I64 pub count: I64 pub sum: F64 pub hasMinMax: Bool pub min: F64 pub max: F64 pub explicitBounds: List[F64] pub bucketCounts: List[I64] }` — Explicit-bucket histogram data point (`bucketCounts.Len() == explicitBounds.Len() + 1`, per-bucket counts).
-- `pub struct SumData { pub isMonotonic: Bool pub dataPoints: List[NumberDataPoint] }` — Payload for an OpenTelemetry Sum metric (`Counter` when `isMonotonic == true`, `UpDownCounter` when `false`).
-- `pub enum MetricData { Sum(SumData) Gauge(List[NumberDataPoint]) Histogram(List[HistogramDataPoint]) }` — Tagged union of collected metric data variants.
-- `pub struct Metric { pub name: String pub description: String pub unit: String pub data: MetricData }` — Collected metric snapshot with metadata and aggregated data points.
-- `pub struct ScopeMetrics { pub scope: InstrumentationScope pub metrics: List[Metric] }` — Metrics emitted by a single `InstrumentationScope`.
-- `pub struct ResourceMetrics { pub resource: Resource pub scopeMetrics: List[ScopeMetrics] }` — Top-level collected metrics batch for a single `Resource`.
-- `pub const MAX_SERIES_PER_INSTRUMENT: I64` — Default maximum number of distinct attribute series tracked per instrument
-- `pub struct Counter { /* private fields */ }` — Monotonically increasing OpenTelemetry `Counter` instrument (non-negative float64 deltas).
-- `pub fun Counter.Add(self, delta: F64, attrs: List[Attribute])` — Adds a non-negative `delta` to the series identified by `attrs` (negative or `NaN` values are ignored per OTel spec).
-- `pub fun Counter.Inc(self, attrs: List[Attribute])` — Increments the series identified by `attrs` by `1.0`.
-- `pub fun Counter.Get(self, attrs: List[Attribute]) -> F64` — Returns the current value for `attrs` (`0.0` if never recorded).
-- `pub fun Counter.DroppedSeries(self) -> I64` — Returns the number of series dropped after reaching `MAX_SERIES_PER_INSTRUMENT`.
-- `pub struct UpDownCounter { /* private fields */ }` — Non-monotonic OpenTelemetry `UpDownCounter` instrument supporting positive and negative deltas.
-- `pub fun UpDownCounter.Add(self, delta: F64, attrs: List[Attribute])` — Adds `delta` (positive or negative; `NaN` ignored) to the series identified by `attrs`.
-- `pub fun UpDownCounter.Get(self, attrs: List[Attribute]) -> F64` — Returns the current value for `attrs` (`0.0` if never recorded).
-- `pub fun UpDownCounter.DroppedSeries(self) -> I64` — Returns the number of series dropped after reaching `MAX_SERIES_PER_INSTRUMENT`.
-- `pub struct Gauge { /* private fields */ }` — Last-value OpenTelemetry `Gauge` instrument.
-- `pub fun Gauge.Set(self, value: F64, attrs: List[Attribute])` — Records the latest gauge value for `attrs` (`NaN` is ignored).
-- `pub fun Gauge.Get(self, attrs: List[Attribute]) -> F64` — Returns the latest value for `attrs` (`0.0` if never recorded).
-- `pub fun Gauge.DroppedSeries(self) -> I64` — Returns the number of series dropped after reaching `MAX_SERIES_PER_INSTRUMENT`.
-- `pub struct Histogram { /* private fields */ }` — Explicit-bucket histogram data point (`bucketCounts.Len() == explicitBounds.Len() + 1`, per-bucket counts).
-- `pub fun Histogram.Record(self, value: F64, attrs: List[Attribute])` — Records an observation `value` into the series identified by `attrs` (`NaN` is ignored).
-- `pub fun Histogram.DroppedSeries(self) -> I64` — Returns the number of series dropped after reaching `MAX_SERIES_PER_INSTRUMENT`.
+- `pub fun OtlpValidateHeader(key: String, value: String) -> Result[Unit,OtelError]` — Validates an HTTP header name/value pair, rejecting CR/LF injection and empty names.
 - `pub struct Meter { /* private fields */ }` — Factory for metric instruments (`Counter`, `UpDownCounter`, `Gauge`, `Histogram`) under an `InstrumentationScope`.
 - `pub fun Meter.Counter(self, name: String, description: String, unit: String) -> Counter` — Creates or returns an existing `Counter` instrument with the given name, description, and unit.
 - `pub fun Meter.UpDownCounter(self, name: String, description: String, unit: String) -> UpDownCounter` — Creates or returns an existing `UpDownCounter` instrument.
@@ -149,6 +103,31 @@ OpenTelemetry typed attributes (`AttrValue`, `Attribute`), `Resource`, and `Inst
 - `pub fun MeterProvider.MeterWithVersion(self, name: String, version: String) -> Meter` — Returns (or creates) a `Meter` for instrumentation scope `(name, version)`.
 - `pub fun MeterProvider.CollectMetrics(self) -> ResourceMetrics` — Collects all recorded metric points at the current UTC wall-clock timestamp.
 - `pub fun MeterProvider.CollectMetricsAt(self, timeUnixNanos: I64) -> ResourceMetrics` — Collects all recorded metric points stamped at `timeUnixNanos`.
+- `pub struct Counter { /* private fields */ }` — Monotonically increasing OpenTelemetry `Counter` instrument (non-negative float64 deltas).
+- `pub fun Counter.Add(self, delta: F64, attrs: List[Attribute])` — Adds a non-negative `delta` to the series identified by `attrs` (negative or `NaN` values are ignored per OTel spec).
+- `pub fun Counter.Inc(self, attrs: List[Attribute])` — Increments the series identified by `attrs` by `1.0`.
+- `pub fun Counter.Get(self, attrs: List[Attribute]) -> F64` — Returns the current value for `attrs` (`0.0` if never recorded).
+- `pub fun Counter.DroppedSeries(self) -> I64` — Returns the number of series dropped after reaching `MAX_SERIES_PER_INSTRUMENT`.
+- `pub struct UpDownCounter { /* private fields */ }` — Non-monotonic OpenTelemetry `UpDownCounter` instrument supporting positive and negative deltas.
+- `pub fun UpDownCounter.Add(self, delta: F64, attrs: List[Attribute])` — Adds `delta` (positive or negative; `NaN` ignored) to the series identified by `attrs`.
+- `pub fun UpDownCounter.Get(self, attrs: List[Attribute]) -> F64` — Returns the current value for `attrs` (`0.0` if never recorded).
+- `pub fun UpDownCounter.DroppedSeries(self) -> I64` — Returns the number of series dropped after reaching `MAX_SERIES_PER_INSTRUMENT`.
+- `pub struct Gauge { /* private fields */ }` — Last-value OpenTelemetry `Gauge` instrument.
+- `pub fun Gauge.Set(self, value: F64, attrs: List[Attribute])` — Records the latest gauge value for `attrs` (`NaN` is ignored).
+- `pub fun Gauge.Get(self, attrs: List[Attribute]) -> F64` — Returns the latest value for `attrs` (`0.0` if never recorded).
+- `pub fun Gauge.DroppedSeries(self) -> I64` — Returns the number of series dropped after reaching `MAX_SERIES_PER_INSTRUMENT`.
+- `pub struct Histogram { /* private fields */ }` — Explicit-bucket OpenTelemetry `Histogram` instrument tracking count, sum, min, max, and per-bucket counts.
+- `pub fun Histogram.Record(self, value: F64, attrs: List[Attribute])` — Records an observation `value` into the series identified by `attrs` (`NaN` is ignored).
+- `pub fun Histogram.DroppedSeries(self) -> I64` — Returns the number of series dropped after reaching `MAX_SERIES_PER_INSTRUMENT`.
+- `pub fun DefaultHistogramBounds() -> List[F64]` — Returns the standard OpenTelemetry explicit histogram bucket boundaries
+- `pub const MAX_SERIES_PER_INSTRUMENT: I64` — Default maximum number of distinct attribute series tracked per instrument
+- `pub struct NumberDataPoint { pub attributes: List[Attribute] pub startTimeUnixNanos: I64 pub timeUnixNanos: I64 pub value: F64 }` — Scalar floating-point data point for `Counter`, `UpDownCounter`, or `Gauge`.
+- `pub struct HistogramDataPoint { pub attributes: List[Attribute] pub startTimeUnixNanos: I64 pub timeUnixNanos: I64 pub count: I64 pub sum: F64 pub hasMinMax: Bool pub min: F64 pub max: F64 pub explicitBounds: List[F64] pub bucketCounts: List[I64] }` — Explicit-bucket histogram data point (`bucketCounts.Len() == explicitBounds.Len() + 1`, per-bucket counts).
+- `pub struct SumData { pub isMonotonic: Bool pub dataPoints: List[NumberDataPoint] }` — Payload for an OpenTelemetry Sum metric (`Counter` when `isMonotonic == true`, `UpDownCounter` when `false`).
+- `pub enum MetricData { Sum(SumData) Gauge(List[NumberDataPoint]) Histogram(List[HistogramDataPoint]) }` — Tagged union of collected metric data variants.
+- `pub struct Metric { pub name: String pub description: String pub unit: String pub data: MetricData }` — Collected metric snapshot with metadata and aggregated data points.
+- `pub struct ScopeMetrics { pub scope: InstrumentationScope pub metrics: List[Metric] }` — Metrics emitted by a single `InstrumentationScope`.
+- `pub struct ResourceMetrics { pub resource: Resource pub scopeMetrics: List[ScopeMetrics] }` — Top-level collected metrics batch for a single `Resource`.
 - `pub const OTEL_SDK_VERSION: String`
 - `pub enum OtlpErrorKind { InvalidConfig Transport HttpStatus Parse }`
 - `pub fun OtlpErrorKind.Eq(self, other: OtlpErrorKind) -> Bool` — OpenTelemetry SDK semantic version used in the default `User-Agent` header.
@@ -183,6 +162,27 @@ OpenTelemetry typed attributes (`AttrValue`, `Attribute`), `Resource`, and `Inst
 - `pub fun EncodeTracesJson(spans: List[SpanData]) -> String` — Encodes a batch of `SpanData` into an OTLP/HTTP JSON v1.3 `ExportTraceServiceRequest` payload
 - `pub fun EncodeMetricsJson(rm: ResourceMetrics) -> String` — Encodes a single `ResourceMetrics` snapshot into an OTLP/HTTP JSON v1.3
 - `pub fun EncodeResourceMetricsListJson(rms: List[ResourceMetrics]) -> String` — Encodes multiple `ResourceMetrics` batches into an OTLP/HTTP JSON v1.3
+- `pub struct Span { /* private fields */ }` — Active or completed OpenTelemetry span. All mutating methods are concurrency-safe and become no-ops after `End()`.
+- `pub fun Span.Context(self) -> SpanContext` — Returns the immutable `SpanContext` identifying this span.
+- `pub fun Span.IsRecording(self) -> Bool` — Returns `true` if this span is sampled and has not yet ended.
+- `pub fun Span.SetName(self, name: String)` — Updates the span name (ignored if not recording).
+- `pub fun Span.SetAttribute(self, attr: Attribute)` — Sets or updates a single attribute on the span (ignored if not recording).
+- `pub fun Span.SetAttributes(self, attrs: List[Attribute])` — Sets or updates multiple attributes on the span (ignored if not recording).
+- `pub fun Span.AddEvent(self, name: String, attrs: List[Attribute])` — Appends a timed event stamped with the current UTC wall clock (ignored if not recording).
+- `pub fun Span.AddEventAt(self, name: String, timeUnixNanos: I64, attrs: List[Attribute])` — Appends a timed event with an explicit Unix nanosecond timestamp (ignored if not recording).
+- `pub fun Span.RecordError(self, message: String)` — Records an `"exception"` event with `exception.message` set to `message`.
+- `pub fun Span.RecordErrorTyped(self, errType: String, message: String)` — Records an `"exception"` event with both `exception.type` and `exception.message`.
+- `pub fun Span.SetStatus(self, status: SpanStatus)` — Sets the span status following OTel precedence rules (`Ok` cannot be overridden; `Unset` is ignored).
+- `pub fun Span.End(self)` — Ends the span at the current UTC wall-clock timestamp and submits it to the `TracerProvider`.
+- `pub fun Span.EndAt(self, endTimeUnixNanos: I64)` — Ends the span at an explicit Unix nanosecond timestamp (clamped to `>= startTimeUnixNanos`).
+- `pub fun Span.Snapshot(self) -> SpanData` — Returns a point-in-time `SpanData` snapshot of this span.
+- `pub struct Tracer { /* private fields */ }` — Creates spans associated with a specific `InstrumentationScope` and `TracerProvider`.
+- `pub fun Tracer.StartSpan(self, name: String) -> Span` — Starts a new root span with default options.
+- `pub fun Tracer.StartSpanWithOptions(self, name: String, opts: SpanOptions) -> Span` — Starts a new root span with explicit `SpanOptions`.
+- `pub fun Tracer.StartChildSpan(self, name: String, parent: Span) -> Span` — Starts a child span linked to `parent` with default options.
+- `pub fun Tracer.StartChildSpanWithOptions(self, name: String, parent: Span, opts: SpanOptions) -> Span` — Starts a child span linked to `parent` with explicit `SpanOptions`.
+- `pub fun Tracer.StartSpanFromContext(self, name: String, parentCtx: SpanContext) -> Span` — Starts a span whose parent is `parentCtx` (e.g. extracted from W3C HTTP headers) with default options.
+- `pub fun Tracer.StartSpanFromContextWithOptions(self, name: String, parentCtx: SpanContext, opts: SpanOptions) -> Span` — Starts a span whose parent is `parentCtx` with explicit `SpanOptions`.
 - `pub fun NowUnixNanos() -> I64` — Returns the current UTC wall-clock timestamp in nanoseconds since the Unix epoch.
 - `pub enum SpanKind { Internal Server Client Producer Consumer }` — OpenTelemetry `SpanKind` classifying the relationship of a span to its parent and children.
 - `pub fun SpanKind.ToOtlpInt(self) -> I64` — Returns the OTLP protobuf enum value (`1`=INTERNAL .. `5`=CONSUMER).
@@ -214,6 +214,34 @@ OpenTelemetry typed attributes (`AttrValue`, `Attribute`), `Resource`, and `Inst
 - `pub fun MemorySpanExporter.Len(self) -> I64` — Returns the number of spans currently stored.
 - `pub fun MemorySpanExporter.Drain(self) -> List[SpanData]` — Removes and returns all stored spans.
 - `pub fun MemorySpanExporter.Reset(self)` — Clears all stored spans.
+- `pub struct TraceStateEntry { pub key: String pub value: String }` — A single `key=value` entry in W3C `tracestate`.
+- `pub fun TraceStateEntry.Eq(self, other: TraceStateEntry) -> Bool`
+- `pub fun ValidateTraceStateKey(key: String) -> Bool` — Validates a W3C `tracestate` key (simple key or `tenant@system` multi-tenant key).
+- `pub fun ValidateTraceStateValue(val: String) -> Bool` — Validates a W3C `tracestate` value (`0*255(chr) nblk-chr`, excluding `,` and `=`).
+- `pub struct TraceState { /* private fields */ }` — A single `key=value` entry in W3C `tracestate`.
+- `pub fun TraceState.Empty() -> TraceState` — Returns an empty `TraceState`.
+- `pub fun TraceState.Parse(header: String) -> Result[TraceState,OtelError]` — Parses a W3C `tracestate` HTTP header value with strict key, value, duplicate, and size validation.
+- `pub fun TraceState.Len(self) -> I64` — Returns the number of entries in this `TraceState`.
+- `pub fun TraceState.IsEmpty(self) -> Bool` — Returns `true` if this `TraceState` has no entries.
+- `pub fun TraceState.Entries(self) -> List[TraceStateEntry]` — Returns a copy of the ordered `TraceStateEntry` list.
+- `pub fun TraceState.Get(self, key: String) -> Option[String]` — Looks up a key in this `TraceState`.
+- `pub fun TraceState.Set(self, key: String, value: String) -> Result[TraceState,OtelError]` — Returns a new `TraceState` with `(key, value)` inserted at the front (updating and repositioning if present).
+- `pub fun TraceState.Delete(self, key: String) -> TraceState` — Returns a new `TraceState` with `key` removed (if present).
+- `pub fun TraceState.Format(self) -> String` — Formats this `TraceState` as a W3C `tracestate` HTTP header string.
+- `pub fun TraceState.Eq(self, other: TraceState) -> Bool`
+- `pub fun TraceState.ToString(self) -> String`
+- `pub struct SpanContext { pub traceId: TraceId pub spanId: SpanId pub traceFlags: TraceFlags pub traceState: TraceState pub isRemote: Bool }` — Immutable identifying portion of a `Span` propagated across process boundaries.
+- `pub fun SpanContext.Empty() -> SpanContext` — Returns an invalid empty `SpanContext`.
+- `pub fun SpanContext.New(traceId: TraceId, spanId: SpanId, traceFlags: TraceFlags, traceState: TraceState, isRemote: Bool) -> SpanContext` — Constructs a `SpanContext` with explicit fields.
+- `pub fun SpanContext.IsValid(self) -> Bool` — Returns `true` if both `traceId` and `spanId` are valid (non-zero).
+- `pub fun SpanContext.IsSampled(self) -> Bool` — Returns `true` if the sampled trace flag is set.
+- `pub fun SpanContext.IsRemote(self) -> Bool` — Returns `true` if this context was extracted from a remote parent.
+- `pub fun SpanContext.WithTraceState(self, ts: TraceState) -> SpanContext` — Returns a copy of this `SpanContext` with updated `TraceState`.
+- `pub fun SpanContext.Eq(self, other: SpanContext) -> Bool`
+- `pub fun ParseTraceparent(header: String) -> Result[SpanContext,OtelError]` — Parses a W3C Trace Context Level 1 `traceparent` header into a remote `SpanContext`.
+- `pub fun FormatTraceparent(ctx: SpanContext) -> String` — Formats a `SpanContext` as a W3C Trace Context version `00` `traceparent` header value.
+- `pub fun InjectHeaders(ctx: SpanContext, headers: Map[String,String])` — Injects W3C `traceparent` (and `tracestate` if non-empty) headers into `headers` when `ctx` is valid.
+- `pub fun ExtractHeaders(headers: Map[String,String]) -> SpanContext` — Extracts a remote `SpanContext` from HTTP headers using case-insensitive lookup for
 - `pub struct TracerProvider { /* private fields */ }` — Configures tracing resources, sampling, span buffering, and batch flushing.
 - `pub fun TracerProvider.New(resource: Resource) -> TracerProvider` — Creates a `TracerProvider` with `AlwaysOn` sampling, `maxBatchSize=512`, and `maxQueueSize=2048`.
 - `pub fun TracerProvider.WithSampler(self, sampler: Sampler) -> TracerProvider` — Configures the `Sampler` used for newly started spans.
@@ -231,27 +259,6 @@ OpenTelemetry typed attributes (`AttrValue`, `Attribute`), `Resource`, and `Inst
 - `pub fun TracerProvider.DrainBatch(self, maxCount: I64) -> List[SpanData]` — Drains up to `maxCount` spans from the pending queue in FIFO order.
 - `pub fun TracerProvider.DrainAll(self) -> List[SpanData]` — Drains all currently queued spans in FIFO order.
 - `pub fun TracerProvider.RequeueBatch(self, batch: List[SpanData])` — Puts a failed export batch back at the front of the pending queue (dropping overflow).
-- `pub fun TracerProvider.FlushWith(self, exportFn: Func(List[SpanData])->Result[Unit,String]) -> Result[I64,String]` — Flushes all pending spans in batches of `maxBatchSize` using `exportFn`.
+- `pub fun TracerProvider.FlushWith(self, exportFn: Func(List[SpanData])->Result[Unit,String]) -> Result[I64,OtelError]` — Flushes all pending spans in batches of `maxBatchSize` using `exportFn`.
 - `pub fun TracerProvider.Shutdown(self)` — Marks the provider as shut down; pending spans are counted as dropped and subsequent
-- `pub struct Span { /* private fields */ }` — Timed annotation attached to a `Span`.
-- `pub fun Span.Context(self) -> SpanContext` — Returns the immutable `SpanContext` identifying this span.
-- `pub fun Span.IsRecording(self) -> Bool` — Returns `true` if this span is sampled and has not yet ended.
-- `pub fun Span.SetName(self, name: String)` — Updates the span name (ignored if not recording).
-- `pub fun Span.SetAttribute(self, attr: Attribute)` — Sets or updates a single attribute on the span (ignored if not recording).
-- `pub fun Span.SetAttributes(self, attrs: List[Attribute])` — Sets or updates multiple attributes on the span (ignored if not recording).
-- `pub fun Span.AddEvent(self, name: String, attrs: List[Attribute])` — Appends a timed event stamped with the current UTC wall clock (ignored if not recording).
-- `pub fun Span.AddEventAt(self, name: String, timeUnixNanos: I64, attrs: List[Attribute])` — Appends a timed event with an explicit Unix nanosecond timestamp (ignored if not recording).
-- `pub fun Span.RecordError(self, message: String)` — Records an `"exception"` event with `exception.message` set to `message`.
-- `pub fun Span.RecordErrorTyped(self, errType: String, message: String)` — Records an `"exception"` event with both `exception.type` and `exception.message`.
-- `pub fun Span.SetStatus(self, status: SpanStatus)` — Sets the span status following OTel precedence rules (`Ok` cannot be overridden; `Unset` is ignored).
-- `pub fun Span.End(self)` — Ends the span at the current UTC wall-clock timestamp and submits it to the `TracerProvider`.
-- `pub fun Span.EndAt(self, endTimeUnixNanos: I64)` — Ends the span at an explicit Unix nanosecond timestamp (clamped to `>= startTimeUnixNanos`).
-- `pub fun Span.Snapshot(self) -> SpanData` — Returns a point-in-time `SpanData` snapshot of this span.
-- `pub struct Tracer { /* private fields */ }` — Configures tracing resources, sampling, span buffering, and batch flushing.
-- `pub fun Tracer.StartSpan(self, name: String) -> Span` — Starts a new root span with default options.
-- `pub fun Tracer.StartSpanWithOptions(self, name: String, opts: SpanOptions) -> Span` — Starts a new root span with explicit `SpanOptions`.
-- `pub fun Tracer.StartChildSpan(self, name: String, parent: Span) -> Span` — Starts a child span linked to `parent` with default options.
-- `pub fun Tracer.StartChildSpanWithOptions(self, name: String, parent: Span, opts: SpanOptions) -> Span` — Starts a child span linked to `parent` with explicit `SpanOptions`.
-- `pub fun Tracer.StartSpanFromContext(self, name: String, parentCtx: SpanContext) -> Span` — Starts a span whose parent is `parentCtx` (e.g. extracted from W3C HTTP headers) with default options.
-- `pub fun Tracer.StartSpanFromContextWithOptions(self, name: String, parentCtx: SpanContext, opts: SpanOptions) -> Span` — Starts a span whose parent is `parentCtx` with explicit `SpanOptions`.
 

@@ -10,7 +10,7 @@ import std.net
 import std.os
 import std.strings
 
-pub const OTEL_SDK_VERSION: String = "0.1.0"
+pub const OTEL_SDK_VERSION: String = "0.2.0"
 
 pub enum OtlpErrorKind {
 	InvalidConfig
@@ -316,7 +316,7 @@ def OtlpHttpExporter {
 		}
 		let headers = self.BuildHeaders()
 		if let .Err(e) = OtlpValidateHeaders(headers) {
-			return .Err(OtlpError.InvalidConfig(e))
+			return .Err(OtlpError.InvalidConfig(e.message))
 		}
 		let req = OtlpHttpRequest{
 			url: url

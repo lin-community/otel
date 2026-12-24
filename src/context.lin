@@ -1,4 +1,5 @@
-//! W3C Trace Context Level 1 (`traceparent` & `tracestate`) types, validation, and HTTP header propagation.
+//! W3C Trace Context Level 1 identifiers (`TraceId`, `SpanId`, `TraceFlags`),
+//! hex/bytes helpers, and CSPRNG fallback accounting.
 
 import std.rand
 import std.strings
@@ -8,8 +9,6 @@ pub const TRACE_FLAG_NONE: U8 = 0x00
 
 /// Trace flag bit indicating the caller may have recorded trace data (`0x01`).
 pub const TRACE_FLAG_SAMPLED: U8 = 0x01
-
-const MAX_TRACESTATE_ENTRIES: I64 = 32
 
 fun LowerHexVal(b: U8) -> I64 {
 	if b >= b'0' && b <= b'9' { return (b - b'0') as I64 }
@@ -26,15 +25,17 @@ fun LowerHexChar(n: U64) -> U8 {
 	}
 }
 
-fun ParseHexU64Lower(s: String, start: I64, len: I64) -> U64 ! String {
+fun ParseHexU64Lower(s: String, start: I64, len: I64) -> U64 ! OtelError {
 	if start < 0 || start + len > s.Len() {
-		return .Err("otel: hex slice out of bounds")
+		return .Err(OtelError.New(.Parse, "otel: hex slice out of bounds"))
 	}
 	var acc: U64 = 0 as U64
 	var i = 0
 	for i < len {
 		let d = LowerHexVal(s.ByteAt(start + i))
-		if d < 0 { return .Err("otel: invalid lowercase hex character") }
+		if d < 0 {
+			return .Err(OtelError.New(.Parse, "otel: invalid lowercase hex character"))
+		}
 		acc = acc << 4 as U64 | d as U64
 		i += 1
 	}
@@ -169,33 +170,37 @@ def TraceId {
 
 	/// Constructs a `TraceId` from two big-endian 64-bit halves, rejecting all-zero.
 
-	pub fun FromU64Pair(hi: U64, lo: U64) -> TraceId ! String {
+	pub fun FromU64Pair(hi: U64, lo: U64) -> TraceId ! OtelError {
 		if hi == 0 as U64 && lo == 0 as U64 {
-			return .Err("otel: trace id must not be all zeros")
+			return .Err(OtelError.New(.InvalidInput, "otel: trace id must not be all zeros"))
 		}
 		.Ok(TraceId{ hi: hi; lo: lo })
 	}
 
 	/// Parses a 32-character lowercase hex string into a `TraceId`, rejecting invalid hex or all-zero.
 
-	pub fun FromHex(hex: String) -> TraceId ! String {
-		if hex.Len() != 32 { return .Err("otel: trace id hex must be 32 characters") }
+	pub fun FromHex(hex: String) -> TraceId ! OtelError {
+		if hex.Len() != 32 {
+			return .Err(OtelError.New(.InvalidInput, "otel: trace id hex must be 32 characters"))
+		}
 		let hi = try ParseHexU64Lower(hex, 0, 16)
 		let lo = try ParseHexU64Lower(hex, 16, 16)
 		if hi == 0 as U64 && lo == 0 as U64 {
-			return .Err("otel: trace id must not be all zeros")
+			return .Err(OtelError.New(.InvalidInput, "otel: trace id must not be all zeros"))
 		}
 		.Ok(TraceId{ hi: hi; lo: lo })
 	}
 
 	/// Constructs a `TraceId` from 16 big-endian bytes, rejecting wrong length or all-zero.
 
-	pub fun FromBytes(bytes: List[U8]) -> TraceId ! String {
-		if bytes.Len() != 16 { return .Err("otel: trace id must be 16 bytes") }
+	pub fun FromBytes(bytes: List[U8]) -> TraceId ! OtelError {
+		if bytes.Len() != 16 {
+			return .Err(OtelError.New(.InvalidInput, "otel: trace id must be 16 bytes"))
+		}
 		let hi = BytesToU64BE(bytes, 0)
 		let lo = BytesToU64BE(bytes, 8)
 		if hi == 0 as U64 && lo == 0 as U64 {
-			return .Err("otel: trace id must not be all zeros")
+			return .Err(OtelError.New(.InvalidInput, "otel: trace id must not be all zeros"))
 		}
 		.Ok(TraceId{ hi: hi; lo: lo })
 	}
@@ -278,26 +283,36 @@ def SpanId {
 
 	/// Constructs a `SpanId` from a non-zero `U64`.
 
-	pub fun FromU64(v: U64) -> SpanId ! String {
-		if v == 0 as U64 { return .Err("otel: span id must not be all zeros") }
+	pub fun FromU64(v: U64) -> SpanId ! OtelError {
+		if v == 0 as U64 {
+			return .Err(OtelError.New(.InvalidInput, "otel: span id must not be all zeros"))
+		}
 		.Ok(SpanId{ val: v })
 	}
 
 	/// Parses a 16-character lowercase hex string into a `SpanId`, rejecting invalid hex or all-zero.
 
-	pub fun FromHex(hex: String) -> SpanId ! String {
-		if hex.Len() != 16 { return .Err("otel: span id hex must be 16 characters") }
+	pub fun FromHex(hex: String) -> SpanId ! OtelError {
+		if hex.Len() != 16 {
+			return .Err(OtelError.New(.InvalidInput, "otel: span id hex must be 16 characters"))
+		}
 		let v = try ParseHexU64Lower(hex, 0, 16)
-		if v == 0 as U64 { return .Err("otel: span id must not be all zeros") }
+		if v == 0 as U64 {
+			return .Err(OtelError.New(.InvalidInput, "otel: span id must not be all zeros"))
+		}
 		.Ok(SpanId{ val: v })
 	}
 
 	/// Constructs a `SpanId` from 8 big-endian bytes, rejecting wrong length or all-zero.
 
-	pub fun FromBytes(bytes: List[U8]) -> SpanId ! String {
-		if bytes.Len() != 8 { return .Err("otel: span id must be 8 bytes") }
+	pub fun FromBytes(bytes: List[U8]) -> SpanId ! OtelError {
+		if bytes.Len() != 8 {
+			return .Err(OtelError.New(.InvalidInput, "otel: span id must be 8 bytes"))
+		}
 		let v = BytesToU64BE(bytes, 0)
-		if v == 0 as U64 { return .Err("otel: span id must not be all zeros") }
+		if v == 0 as U64 {
+			return .Err(OtelError.New(.InvalidInput, "otel: span id must not be all zeros"))
+		}
 		.Ok(SpanId{ val: v })
 	}
 
@@ -415,419 +430,6 @@ def TraceFlags: Eq, ToString {
 	pub fun ToString(self) -> String {
 		self.ToHex()
 	}
-}
-
-// ============================================================================
-// TraceState (W3C Trace Context §3.3)
-// ============================================================================
-
-/// A single `key=value` entry in W3C `tracestate`.
-pub struct TraceStateEntry {
-	pub key: String
-	pub value: String
-}
-
-def TraceStateEntry: Eq {
-	pub fun Eq(self, other: TraceStateEntry) -> Bool {
-		self.key == other.key && self.value == other.value
-	}
-}
-
-fun IsLowerAlpha(b: U8) -> Bool {
-	b >= b'a' && b <= b'z'
-}
-
-fun IsDigitByte(b: U8) -> Bool {
-	b >= b'0' && b <= b'9'
-}
-
-fun IsTraceStateKeyChar(b: U8) -> Bool {
-	IsLowerAlpha(b) || IsDigitByte(b) || b == b'_' || b == b'-' || b == b'*' || b == b'/'
-}
-
-/// Validates a W3C `tracestate` key (simple key or `tenant@system` multi-tenant key).
-pub fun ValidateTraceStateKey(key: String) -> Bool {
-	let n = key.Len()
-	if n == 0 || n > 256 { return false }
-	var atIdx: I64 = -1
-	var i = 0
-	for i < n {
-		if key.ByteAt(i) == b'@' {
-			if atIdx >= 0 { return false }
-			atIdx = i
-		}
-		i += 1
-	}
-	if atIdx < 0 {
-		// Simple key: lcalpha 0*255(lcalpha / DIGIT / "_" / "-" / "*" / "/")
-		if !IsLowerAlpha(key.ByteAt(0)) { return false }
-		var j = 1
-		for j < n {
-			if !IsTraceStateKeyChar(key.ByteAt(j)) { return false }
-			j += 1
-		}
-		return true
-	}
-	// Multi-tenant key: tenant-id "@" system-id
-	let tenantLen = atIdx
-	let systemLen = n - atIdx - 1
-	if tenantLen < 1 || tenantLen > 241 || systemLen < 1 || systemLen > 14 {
-		return false
-	}
-	let t0 = key.ByteAt(0)
-	if !IsLowerAlpha(t0) && !IsDigitByte(t0) { return false }
-	var ti = 1
-	for ti < tenantLen {
-		if !IsTraceStateKeyChar(key.ByteAt(ti)) { return false }
-		ti += 1
-	}
-	let s0 = key.ByteAt(atIdx + 1)
-	if !IsLowerAlpha(s0) { return false }
-	var si = atIdx + 2
-	for si < n {
-		if !IsTraceStateKeyChar(key.ByteAt(si)) { return false }
-		si += 1
-	}
-	true
-}
-
-/// Validates a W3C `tracestate` value (`0*255(chr) nblk-chr`, excluding `,` and `=`).
-pub fun ValidateTraceStateValue(val: String) -> Bool {
-	let n = val.Len()
-	if n == 0 || n > 256 { return false }
-	var i = 0
-	for i < n {
-		let b = val.ByteAt(i)
-		if b < 0x20 || b > 0x7E || b == b',' || b == b'=' { return false }
-		i += 1
-	}
-	// Last byte must be nblk-chr (cannot be 0x20 space)
-	val.ByteAt(n - 1) != 0x20
-}
-
-/// Ordered list of vendor-specific `key=value` entries carried in the W3C `tracestate` header.
-pub struct TraceState {
-	entries: List[TraceStateEntry]
-}
-
-def TraceState {
-	/// Returns an empty `TraceState`.
-	pub fun Empty() -> TraceState {
-		let items: List[TraceStateEntry] = []
-		TraceState{ entries: items }
-	}
-
-	/// Parses a W3C `tracestate` HTTP header value with strict key, value, duplicate, and size validation.
-
-	pub fun Parse(header: String) -> TraceState ! String {
-		let entries: List[TraceStateEntry] = List[TraceStateEntry].WithCapacity(if header.Len() / 8 < MAX_TRACESTATE_ENTRIES { header.Len() / 8 } else { MAX_TRACESTATE_ENTRIES })
-		let seen: Map[String, Bool] = [:]
-		let n = header.Len()
-		var start = 0
-		for start <= n {
-			var end = start
-			for end < n && header.ByteAt(end) != b',' {
-				end += 1
-			}
-			let member = TrimHttpOws(header[start..end])
-			if member.Len() > 0 {
-				var eqIdx: I64 = -1
-				var k = 0
-				for k < member.Len() {
-					if member.ByteAt(k) == b'=' {
-						eqIdx = k
-						break
-					}
-					k += 1
-				}
-				if eqIdx <= 0 { return .Err("otel: invalid tracestate list member: " + member) }
-				let key = member[0..eqIdx]
-				let val = member[eqIdx + 1..member.Len()]
-				if !ValidateTraceStateKey(key) {
-					return .Err("otel: invalid tracestate key: " + key)
-				}
-				if !ValidateTraceStateValue(val) {
-					return .Err("otel: invalid tracestate value for key: " + key)
-				}
-				if seen.Has(key) { return .Err("otel: duplicate tracestate key: " + key) }
-				if entries.Len() >= MAX_TRACESTATE_ENTRIES {
-					return .Err("otel: tracestate exceeds maximum 32 entries")
-				}
-				seen.Set(key, true)
-				entries.Push(TraceStateEntry{ key: key; value: val })
-			}
-			start = end + 1
-		}
-		.Ok(TraceState{ entries: entries })
-	}
-
-	/// Returns the number of entries in this `TraceState`.
-
-	pub fun Len(self) -> I64 {
-		self.entries.Len()
-	}
-
-	/// Returns `true` if this `TraceState` has no entries.
-
-	pub fun IsEmpty(self) -> Bool {
-		self.entries.Len() == 0
-	}
-
-	/// Returns a copy of the ordered `TraceStateEntry` list.
-
-	pub fun Entries(self) -> List[TraceStateEntry] {
-		let out: List[TraceStateEntry] = List[TraceStateEntry].WithCapacity(self.entries.Len())
-		if self.entries.Len() > 0 {
-			out.AppendSlice(self.entries[0..self.entries.Len()])
-		}
-		out
-	}
-
-	/// Looks up a key in this `TraceState`.
-
-	pub fun Get(self, key: String) -> ?String {
-		var i = 0
-		for i < self.entries.Len() {
-			if self.entries[i].key == key { return .Some(self.entries[i].value) }
-			i += 1
-		}
-		.None
-	}
-
-	/// Returns a new `TraceState` with `(key, value)` inserted at the front (updating and repositioning if present).
-
-	pub fun Set(self, key: String, value: String) -> TraceState ! String {
-		if !ValidateTraceStateKey(key) {
-			return .Err("otel: invalid tracestate key: " + key)
-		}
-		if !ValidateTraceStateValue(value) {
-			return .Err("otel: invalid tracestate value for key: " + key)
-		}
-		let next: List[TraceStateEntry] = List[TraceStateEntry].WithCapacity(if self.entries.Len() + 1 < MAX_TRACESTATE_ENTRIES { self.entries.Len() + 1 } else { MAX_TRACESTATE_ENTRIES })
-		next.Push(TraceStateEntry{ key: key; value: value })
-		var i = 0
-		for i < self.entries.Len() && next.Len() < MAX_TRACESTATE_ENTRIES {
-			let e = self.entries[i]
-			if e.key != key {
-				next.Push(e)
-			}
-			i += 1
-		}
-		.Ok(TraceState{ entries: next })
-	}
-
-	/// Returns a new `TraceState` with `key` removed (if present).
-
-	pub fun Delete(self, key: String) -> TraceState {
-		let next: List[TraceStateEntry] = List[TraceStateEntry].WithCapacity(self.entries.Len())
-		var i = 0
-		for i < self.entries.Len() {
-			let e = self.entries[i]
-			if e.key != key {
-				next.Push(e)
-			}
-			i += 1
-		}
-		TraceState{ entries: next }
-	}
-
-	/// Formats this `TraceState` as a W3C `tracestate` HTTP header string.
-
-	pub fun Format(self) -> String {
-		if self.entries.Len() == 0 { return "" }
-		let sb = StringBuilder.New()
-		var i = 0
-		for i < self.entries.Len() {
-			if i > 0 {
-				sb.AppendByte(b',')
-			}
-			sb.Append(self.entries[i].key)
-			sb.AppendByte(b'=')
-			sb.Append(self.entries[i].value)
-			i += 1
-		}
-		sb.Build()
-	}
-}
-
-def TraceState: Eq, ToString {
-	pub fun Eq(self, other: TraceState) -> Bool {
-		if self.entries.Len() != other.entries.Len() { return false }
-		var i = 0
-		for i < self.entries.Len() {
-			if self.entries[i] != other.entries[i] { return false }
-			i += 1
-		}
-		true
-	}
-
-	pub fun ToString(self) -> String {
-		self.Format()
-	}
-}
-
-// ============================================================================
-// SpanContext & W3C traceparent / HTTP propagation
-// ============================================================================
-
-/// Immutable identifying portion of a `Span` propagated across process boundaries.
-pub struct SpanContext {
-	pub traceId: TraceId
-	pub spanId: SpanId
-	pub traceFlags: TraceFlags
-	pub traceState: TraceState
-	pub isRemote: Bool
-}
-
-def SpanContext {
-	/// Returns an invalid empty `SpanContext`.
-	pub fun Empty() -> SpanContext {
-		SpanContext{
-			traceId: TraceId.Zero()
-			spanId: SpanId.Zero()
-			traceFlags: TraceFlags.None()
-			traceState: TraceState.Empty()
-			isRemote: false
-		}
-	}
-
-	/// Constructs a `SpanContext` with explicit fields.
-
-	pub fun New(traceId: TraceId, spanId: SpanId, traceFlags: TraceFlags, traceState: TraceState, isRemote: Bool) -> SpanContext {
-		SpanContext{
-			traceId: traceId
-			spanId: spanId
-			traceFlags: traceFlags
-			traceState: traceState
-			isRemote: isRemote
-		}
-	}
-
-	/// Returns `true` if both `traceId` and `spanId` are valid (non-zero).
-
-	pub fun IsValid(self) -> Bool {
-		self.traceId.IsValid() && self.spanId.IsValid()
-	}
-
-	/// Returns `true` if the sampled trace flag is set.
-
-	pub fun IsSampled(self) -> Bool {
-		self.traceFlags.IsSampled()
-	}
-
-	/// Returns `true` if this context was extracted from a remote parent.
-
-	pub fun IsRemote(self) -> Bool {
-		self.isRemote
-	}
-
-	/// Returns a copy of this `SpanContext` with updated `TraceState`.
-
-	pub fun WithTraceState(self, ts: TraceState) -> SpanContext {
-		SpanContext{
-			traceId: self.traceId
-			spanId: self.spanId
-			traceFlags: self.traceFlags
-			traceState: ts
-			isRemote: self.isRemote
-		}
-	}
-}
-
-def SpanContext: Eq {
-	pub fun Eq(self, other: SpanContext) -> Bool {
-		self.traceId == other.traceId && self.spanId == other.spanId && self.traceFlags == other.traceFlags && self.traceState == other.traceState && self.isRemote == other.isRemote
-	}
-}
-
-/// Parses a W3C Trace Context Level 1 `traceparent` header into a remote `SpanContext`.
-///
-/// Accepts version `00` (exact 55 characters after optional HTTP OWS) as well as forward-compatible
-/// future versions `01`..`fe` (ignoring `"-..."` trailing fields). Rejects version `ff`, uppercase
-/// hex digits, malformed delimiters, and all-zero `trace-id` or `parent-id`.
-pub fun ParseTraceparent(header: String) -> SpanContext ! String {
-	let s = TrimHttpOws(header)
-	let n = s.Len()
-	if n < 55 { return .Err("otel: traceparent too short") }
-	if s.ByteAt(2) != b'-' || s.ByteAt(35) != b'-' || s.ByteAt(52) != b'-' {
-		return .Err("otel: traceparent has invalid '-' delimiters")
-	}
-	let version = try ParseHexU64Lower(s, 0, 2)
-	if version == 0xFF as U64 {
-		return .Err("otel: traceparent version 'ff' is invalid")
-	}
-	if version == 0 as U64 {
-		if n != 55 {
-			return .Err("otel: traceparent version 00 must be exactly 55 characters")
-		}
-	} else {
-		// Future version 01..fe: either exact 55 chars or '-' followed by non-empty extension
-		if n > 55 {
-			if s.ByteAt(55) != b'-' || n == 56 {
-				return .Err("otel: traceparent future version extension must start with '-' and be non-empty")
-			}
-		}
-	}
-	let traceId = try TraceId.FromHex(s[3..35])
-	let spanId = try SpanId.FromHex(s[36..52])
-	let flagsU64 = try ParseHexU64Lower(s, 53, 2)
-	let flags = TraceFlags.FromByte((flagsU64 & 0xFF as U64) as U8)
-	.Ok(SpanContext{
-		traceId: traceId
-		spanId: spanId
-		traceFlags: flags
-		traceState: TraceState.Empty()
-		isRemote: true
-	})
-}
-
-/// Formats a `SpanContext` as a W3C Trace Context version `00` `traceparent` header value.
-pub fun FormatTraceparent(ctx: SpanContext) -> String {
-	let sb = StringBuilder.New()
-	sb.Append("00-")
-	sb.Append(ctx.traceId.ToHex())
-	sb.AppendByte(b'-')
-	sb.Append(ctx.spanId.ToHex())
-	sb.AppendByte(b'-')
-	sb.Append(ctx.traceFlags.ToHex())
-	sb.Build()
-}
-
-/// Injects W3C `traceparent` (and `tracestate` if non-empty) headers into `headers` when `ctx` is valid.
-pub fun InjectHeaders(ctx: SpanContext, headers: Map[String, String]) {
-	if !ctx.IsValid() { return }
-	headers.Set("traceparent", FormatTraceparent(ctx))
-	if !ctx.traceState.IsEmpty() {
-		headers.Set("tracestate", ctx.traceState.Format())
-	}
-}
-
-fun LookupHeaderCI(headers: Map[String, String], target: String) -> ?String {
-	for k, v in headers {
-		if AsciiEqIgnoreCase(k, target) { return .Some(v) }
-	}
-	.None
-}
-
-/// Extracts a remote `SpanContext` from HTTP headers using case-insensitive lookup for
-/// `traceparent` and `tracestate`. Returns an empty/invalid `SpanContext` if `traceparent`
-/// is absent or invalid. Per W3C Trace Context §3.3, an invalid `tracestate` is ignored
-/// without discarding a valid `traceparent`.
-pub fun ExtractHeaders(headers: Map[String, String]) -> SpanContext {
-	let tp = match LookupHeaderCI(headers, "traceparent") {
-		.Some(v) => v
-		.None => return SpanContext.Empty()
-	}
-	var ctx = match ParseTraceparent(tp) {
-		.Ok(c) => c
-		.Err(_) => return SpanContext.Empty()
-	}
-	if let .Some(tsRaw) = LookupHeaderCI(headers, "tracestate") {
-		if let .Ok(ts) = TraceState.Parse(tsRaw) {
-			ctx.traceState = ts
-		}
-	}
-	ctx
 }
 
 let gRandomFallbackCount: Mutex[I64] = Mutex.New(0)

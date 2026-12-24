@@ -1,0 +1,398 @@
+//! OpenTelemetry `Meter` and `MeterProvider` for registering instruments and collecting `ResourceMetrics`.
+
+enum RegisteredInstrument {
+	Counter(Counter)
+	UpDownCounter(UpDownCounter)
+	Gauge(Gauge)
+	Histogram(Histogram)
+}
+
+struct MeterInner {
+	scope: InstrumentationScope
+	startTimeUnixNanos: I64
+	instruments: List[RegisteredInstrument]
+	indexByName: Map[String, I64]
+	typeByName: Map[String, String]
+	conflicts: List[String]
+}
+
+fun MetricInstrumentKey(name: String, kind: String) -> String {
+	kind + "\x1F" + name
+}
+
+/// Builds the diagnostic recorded when a metric name is registered with a different instrument type.
+fun MetricConflictMessage(name: String) -> String {
+	"otel: metric name '" + name + "' already registered with a different instrument type"
+}
+
+struct CounterSlot {
+	val: ?Counter
+}
+
+struct UpDownCounterSlot {
+	val: ?UpDownCounter
+}
+
+struct GaugeSlot {
+	val: ?Gauge
+}
+
+struct HistogramSlot {
+	val: ?Histogram
+}
+
+struct ScopeMetricsSlot {
+	val: ScopeMetrics
+}
+
+/// Factory for metric instruments (`Counter`, `UpDownCounter`, `Gauge`, `Histogram`) under an `InstrumentationScope`.
+pub struct Meter {
+	mu: Mutex[MeterInner]
+}
+
+def Meter {
+	fun New(scope: InstrumentationScope, startNs: I64) -> Meter {
+		let emptyInsts: List[RegisteredInstrument] = []
+		let emptyIdx: Map[String, I64] = [:]
+		let emptyTypes: Map[String, String] = [:]
+		let emptyConf: List[String] = []
+		Meter{
+			mu: Mutex[MeterInner].New(MeterInner{
+				scope: scope
+				startTimeUnixNanos: startNs
+				instruments: emptyInsts
+				indexByName: emptyIdx
+				typeByName: emptyTypes
+				conflicts: emptyConf
+			})
+		}
+	}
+
+	/// Creates or returns an existing `Counter` instrument with the given name, description, and unit.
+
+	pub fun Counter(self, name: String, description: String, unit: String) -> Counter {
+		let out = box CounterSlot{ val: .None }
+		self.mu.With((st) => {
+			let key = MetricInstrumentKey(name, "counter")
+			if let .Some(idx) = st.indexByName.Get(key) {
+				match st.instruments[idx] {
+					.Counter(existing) => {
+						out.val = .Some(existing)
+						return
+					}
+					_ => {}
+				}
+			}
+			var cur = *st
+			match cur.typeByName.Get(name) {
+				.Some(existingType) => {
+					if existingType != "counter" {
+						cur.conflicts.Push(MetricConflictMessage(name))
+					}
+				}
+				.None => {
+					cur.typeByName.Set(name, "counter")
+				}
+			}
+			let c = Counter.New(name, description, unit, cur.startTimeUnixNanos)
+			let idx = cur.instruments.Len()
+			cur.instruments.Push(RegisteredInstrument.Counter(c))
+			cur.indexByName.Set(key, idx)
+			*st = cur
+			out.val = .Some(c)
+		})
+		match out.val {
+			.Some(c) => c
+			.None => panic "otel: meter counter creation failed"
+		}
+	}
+
+	/// Creates or returns an existing `UpDownCounter` instrument.
+
+	pub fun UpDownCounter(self, name: String, description: String, unit: String) -> UpDownCounter {
+		let out = box UpDownCounterSlot{ val: .None }
+		self.mu.With((st) => {
+			let key = MetricInstrumentKey(name, "updowncounter")
+			if let .Some(idx) = st.indexByName.Get(key) {
+				match st.instruments[idx] {
+					.UpDownCounter(existing) => {
+						out.val = .Some(existing)
+						return
+					}
+					_ => {}
+				}
+			}
+			var cur = *st
+			match cur.typeByName.Get(name) {
+				.Some(existingType) => {
+					if existingType != "updowncounter" {
+						cur.conflicts.Push(MetricConflictMessage(name))
+					}
+				}
+				.None => {
+					cur.typeByName.Set(name, "updowncounter")
+				}
+			}
+			let c = UpDownCounter.New(name, description, unit, cur.startTimeUnixNanos)
+			let idx = cur.instruments.Len()
+			cur.instruments.Push(RegisteredInstrument.UpDownCounter(c))
+			cur.indexByName.Set(key, idx)
+			*st = cur
+			out.val = .Some(c)
+		})
+		match out.val {
+			.Some(c) => c
+			.None => panic "otel: meter up-down counter creation failed"
+		}
+	}
+
+	/// Creates or returns an existing `Gauge` instrument.
+
+	pub fun Gauge(self, name: String, description: String, unit: String) -> Gauge {
+		let out = box GaugeSlot{ val: .None }
+		self.mu.With((st) => {
+			let key = MetricInstrumentKey(name, "gauge")
+			if let .Some(idx) = st.indexByName.Get(key) {
+				match st.instruments[idx] {
+					.Gauge(existing) => {
+						out.val = .Some(existing)
+						return
+					}
+					_ => {}
+				}
+			}
+			var cur = *st
+			match cur.typeByName.Get(name) {
+				.Some(existingType) => {
+					if existingType != "gauge" {
+						cur.conflicts.Push(MetricConflictMessage(name))
+					}
+				}
+				.None => {
+					cur.typeByName.Set(name, "gauge")
+				}
+			}
+			let g = Gauge.New(name, description, unit, cur.startTimeUnixNanos)
+			let idx = cur.instruments.Len()
+			cur.instruments.Push(RegisteredInstrument.Gauge(g))
+			cur.indexByName.Set(key, idx)
+			*st = cur
+			out.val = .Some(g)
+		})
+		match out.val {
+			.Some(g) => g
+			.None => panic "otel: meter gauge creation failed"
+		}
+	}
+
+	/// Creates or returns an existing `Histogram` instrument using `DefaultHistogramBounds()`.
+
+	pub fun Histogram(self, name: String, description: String, unit: String) -> Histogram {
+		self.HistogramWithBounds(name, description, unit, DefaultHistogramBounds())
+	}
+
+	/// Creates or returns an existing `Histogram` instrument with explicit bucket boundaries.
+
+	pub fun HistogramWithBounds(self, name: String, description: String, unit: String, bounds: List[F64]) -> Histogram {
+		let out = box HistogramSlot{ val: .None }
+		self.mu.With((st) => {
+			let key = MetricInstrumentKey(name, "histogram")
+			if let .Some(idx) = st.indexByName.Get(key) {
+				match st.instruments[idx] {
+					.Histogram(existing) => {
+						out.val = .Some(existing)
+						return
+					}
+					_ => {}
+				}
+			}
+			var cur = *st
+			match cur.typeByName.Get(name) {
+				.Some(existingType) => {
+					if existingType != "histogram" {
+						cur.conflicts.Push(MetricConflictMessage(name))
+					}
+				}
+				.None => {
+					cur.typeByName.Set(name, "histogram")
+				}
+			}
+			let h = Histogram.New(name, description, unit, bounds, cur.startTimeUnixNanos)
+			let idx = cur.instruments.Len()
+			cur.instruments.Push(RegisteredInstrument.Histogram(h))
+			cur.indexByName.Set(key, idx)
+			*st = cur
+			out.val = .Some(h)
+		})
+		match out.val {
+			.Some(h) => h
+			.None => panic "otel: meter histogram creation failed"
+		}
+	}
+
+	/// Returns recorded metric-name/type conflict diagnostics (same name registered with different types).
+
+	pub fun Conflicts(self) -> List[String] {
+		let empty: List[String] = []
+		let out = box StringListSlot{ val: empty }
+		self.mu.With((st) => {
+			let copy: List[String] = List[String].WithCapacity(st.conflicts.Len())
+			if st.conflicts.Len() > 0 {
+				copy.AppendSlice(st.conflicts[0..st.conflicts.Len()])
+			}
+			out.val = copy
+		})
+		out.val
+	}
+
+	/// Returns the number of recorded metric-name/type conflicts.
+
+	pub fun ConflictCount(self) -> I64 {
+		let out = box MetricI64Slot{ val: 0 }
+		self.mu.With((st) => {
+			out.val = st.conflicts.Len()
+		})
+		out.val
+	}
+
+	fun Collect(self, timeUnixNanos: I64) -> ScopeMetrics {
+		let emptyMetrics: List[Metric] = []
+		let out = box ScopeMetricsSlot{
+			val: ScopeMetrics{ scope: InstrumentationScope.New("", ""); metrics: emptyMetrics }
+		}
+		self.mu.With((st) => {
+			let collected: List[Metric] = List[Metric].WithCapacity(st.instruments.Len())
+			var i = 0
+			for i < st.instruments.Len() {
+				let m = match st.instruments[i] {
+					.Counter(c) => c.Collect(timeUnixNanos)
+					.UpDownCounter(u) => u.Collect(timeUnixNanos)
+					.Gauge(g) => g.Collect(timeUnixNanos)
+					.Histogram(h) => h.Collect(timeUnixNanos)
+				}
+				let hasPoints = match m.data {
+					.Sum(sd) => sd.dataPoints.Len() > 0
+					.Gauge(pts) => pts.Len() > 0
+					.Histogram(pts) => pts.Len() > 0
+				}
+				if hasPoints {
+					collected.Push(m)
+				}
+				i += 1
+			}
+			out.val = ScopeMetrics{ scope: st.scope; metrics: collected }
+		})
+		out.val
+	}
+}
+
+struct MeterProviderInner {
+	resource: Resource
+	startTimeUnixNanos: I64
+	meters: List[Meter]
+	indexByKey: Map[String, I64]
+}
+
+struct MeterSlot {
+	val: ?Meter
+}
+
+struct ResourceMetricsSlot {
+	val: ResourceMetrics
+}
+
+/// Manages `Meter` instances and collects aggregated `ResourceMetrics` snapshots for export.
+pub struct MeterProvider {
+	mu: Mutex[MeterProviderInner]
+}
+
+def MeterProvider {
+	/// Creates a `MeterProvider` bound to `resource`.
+	pub fun New(resource: Resource) -> MeterProvider {
+		MeterProvider.NewWithStartTime(resource, NowUnixNanos())
+	}
+
+	/// Creates a `MeterProvider` with an explicit start timestamp (in Unix nanoseconds) for deterministic tests.
+
+	pub fun NewWithStartTime(resource: Resource, startTimeUnixNanos: I64) -> MeterProvider {
+		let emptyMeters: List[Meter] = []
+		let emptyIdx: Map[String, I64] = [:]
+		MeterProvider{
+			mu: Mutex[MeterProviderInner].New(MeterProviderInner{
+				resource: resource
+				startTimeUnixNanos: startTimeUnixNanos
+				meters: emptyMeters
+				indexByKey: emptyIdx
+			})
+		}
+	}
+
+	/// Returns the `Resource` bound to this provider.
+
+	pub fun Resource(self) -> Resource {
+		let out = box ResourceSlot{ val: Resource.Empty() }
+		self.mu.With((st) => {
+			out.val = st.resource
+		})
+		out.val
+	}
+
+	/// Returns (or creates) a `Meter` for instrumentation scope `name` (empty version).
+
+	pub fun Meter(self, name: String) -> Meter {
+		self.MeterWithVersion(name, "")
+	}
+
+	/// Returns (or creates) a `Meter` for instrumentation scope `(name, version)`.
+
+	pub fun MeterWithVersion(self, name: String, version: String) -> Meter {
+		let scope = InstrumentationScope.New(name, version)
+		let key = scope.CanonicalKey()
+		let out = box MeterSlot{ val: .None }
+		self.mu.With((st) => {
+			if let .Some(idx) = st.indexByKey.Get(key) {
+				out.val = .Some(st.meters[idx])
+				return
+			}
+			var cur = *st
+			let m = Meter.New(scope, cur.startTimeUnixNanos)
+			let idx = cur.meters.Len()
+			cur.meters.Push(m)
+			cur.indexByKey.Set(key, idx)
+			*st = cur
+			out.val = .Some(m)
+		})
+		match out.val {
+			.Some(m) => m
+			.None => panic "otel: meter creation failed"
+		}
+	}
+
+	/// Collects all recorded metric points at the current UTC wall-clock timestamp.
+
+	pub fun CollectMetrics(self) -> ResourceMetrics {
+		self.CollectMetricsAt(NowUnixNanos())
+	}
+
+	/// Collects all recorded metric points stamped at `timeUnixNanos`.
+
+	pub fun CollectMetricsAt(self, timeUnixNanos: I64) -> ResourceMetrics {
+		let emptyScopes: List[ScopeMetrics] = []
+		let out = box ResourceMetricsSlot{
+			val: ResourceMetrics{ resource: Resource.Empty(); scopeMetrics: emptyScopes }
+		}
+		self.mu.With((st) => {
+			let scopes: List[ScopeMetrics] = List[ScopeMetrics].WithCapacity(st.meters.Len())
+			var i = 0
+			for i < st.meters.Len() {
+				let sm = st.meters[i].Collect(timeUnixNanos)
+				if sm.metrics.Len() > 0 {
+					scopes.Push(sm)
+				}
+				i += 1
+			}
+			out.val = ResourceMetrics{ resource: st.resource; scopeMetrics: scopes }
+		})
+		out.val
+	}
+}

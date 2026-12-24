@@ -15,13 +15,13 @@ import tls
 const DEFAULT_OTLP_HTTPS_TIMEOUT_MS: I64 = 10000
 
 fun OtlpTlsReadMore(var stream: tls.TlsStream, buf: List[U8], max: I64) -> I64 ! String {
-	match stream.Read(max) {
+	match stream.ReadTyped(max) {
 		.Ok(chunk) => {
 			if chunk.Len() == 0 { return .Ok(0) }
 			buf.AppendSlice(chunk.AsSlice())
 			.Ok(chunk.Len())
 		}
-		.Err(e) => .Err(e)
+		.Err(e) => .Err(e.ToString())
 	}
 }
 
@@ -120,9 +120,9 @@ fun ExecuteOtlpHttps(req: OtlpHttpRequest, u: http.ParsedUrl, rootCaPem: String)
 	tlsCfg.readTimeoutMs = timeoutMs
 	tlsCfg.writeTimeoutMs = timeoutMs
 	if rootCaPem.Trim() != "" {
-		match tlsCfg.AddRootCaPem(rootCaPem) {
+		match tlsCfg.AddRootCaPemTyped(rootCaPem) {
 			.Ok(_) => {}
-			.Err(e) => return .Err(OtlpError.InvalidConfig("invalid custom CA PEM: " + e))
+			.Err(e) => return .Err(OtlpError.InvalidConfig("invalid custom CA PEM: " + e.ToString()))
 		}
 	}
 
@@ -140,12 +140,12 @@ fun ExecuteOtlpHttps(req: OtlpHttpRequest, u: http.ParsedUrl, rootCaPem: String)
 	tcp.SetReadTimeout(time.Duration.FromMillis(timeoutMs))
 	tcp.SetWriteTimeout(time.Duration.FromMillis(timeoutMs))
 
-	var stream = match tls.TlsClient.Handshake(tcp, u.host, tlsCfg) {
+	var stream = match tls.TlsClient.HandshakeTyped(tcp, u.host, tlsCfg) {
 		.Ok(s) => s
 		.Err(e) => {
 			var t = tcp
 			t.Close()
-			return .Err(OtlpError.Transport("https: tls handshake failed: " + e))
+			return .Err(OtlpError.Transport("https: tls handshake failed: " + e.ToString()))
 		}
 	}
 	defer {
@@ -153,9 +153,9 @@ fun ExecuteOtlpHttps(req: OtlpHttpRequest, u: http.ParsedUrl, rootCaPem: String)
 	}
 
 	let reqBytes = OtlpBuildRequestBytes(req, u)
-	match stream.WriteAll(reqBytes) {
+	match stream.WriteAllTyped(reqBytes) {
 		.Ok(_) => {}
-		.Err(e) => return .Err(OtlpError.Transport("https: send failed: " + e))
+		.Err(e) => return .Err(OtlpError.Transport("https: send failed: " + e.ToString()))
 	}
 
 	var rb = OtlpReadBuf.New()

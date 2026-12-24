@@ -1,0 +1,70 @@
+//! Structured error types for the core OpenTelemetry SDK (`OtelErrorKind`, `OtelError`).
+
+/// Category of a core OpenTelemetry SDK error.
+pub enum OtelErrorKind {
+	InvalidInput
+	InvalidConfig
+	Parse
+	LimitExceeded
+	Internal
+}
+
+def OtelErrorKind: Eq, ToString {
+	pub fun Eq(self, other: OtelErrorKind) -> Bool {
+		match self {
+			.InvalidInput => match other {
+				.InvalidInput => true
+				_ => false
+			}
+			.InvalidConfig => match other {
+				.InvalidConfig => true
+				_ => false
+			}
+			.Parse => match other {
+				.Parse => true
+				_ => false
+			}
+			.LimitExceeded => match other {
+				.LimitExceeded => true
+				_ => false
+			}
+			.Internal => match other {
+				.Internal => true
+				_ => false
+			}
+		}
+	}
+
+	pub fun ToString(self) -> String {
+		match self {
+			.InvalidInput => "invalid_input"
+			.InvalidConfig => "invalid_config"
+			.Parse => "parse"
+			.LimitExceeded => "limit_exceeded"
+			.Internal => "internal"
+		}
+	}
+}
+
+/// Structured error returned by fallible OpenTelemetry SDK APIs.
+pub struct OtelError {
+	pub kind: OtelErrorKind
+	pub message: String
+}
+
+def OtelError {
+	/// Constructs a new `OtelError` with the given kind and diagnostic message.
+	pub fun New(kind: OtelErrorKind, message: String) -> OtelError {
+		OtelError{ kind: kind; message: message }
+	}
+}
+
+def OtelError: Eq, ToString {
+	pub fun Eq(self, other: OtelError) -> Bool {
+		self.kind == other.kind && self.message == other.message
+	}
+
+	pub fun ToString(self) -> String {
+		self.kind.ToString() + ": " + self.message
+	}
+}

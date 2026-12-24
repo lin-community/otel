@@ -6,7 +6,8 @@
 
 ## 功能特性
 
-- **100% 纯 Lin（`[pure]`）**：包内无 `std.ffi`、`@Extern` 或 `@Link`（仅依赖纯 Lin 的 `lin-community/tls` 提供 HTTPS 支持）。核心 W3C Trace Context、Tracing SDK、Metrics SDK 以及 OTLP/HTTP JSON 编码器均与目标平台无关。
+- **100% 纯 Lin（`[pure]`）**：包内无 `std.ffi`、`@Extern` 或 `@Link`（仅依赖纯 Lin 的 `lin-community/tls >=0.3.6` 提供 HTTPS 支持）。核心 W3C Trace Context、Tracing SDK、Metrics SDK、结构化 `OtelError`/`OtelErrorKind` 以及 OTLP/HTTP JSON 编码器均与目标平台无关。
+- **结构化错误（`OtelError` / `OtelErrorKind`）**：核心可失败 API（`TraceId.From*`、`SpanId.From*`、`TraceState.Parse`/`Set`、`ParseTraceparent`、`OtlpValidateHeader`、`TracerProvider.FlushWith`）统一返回结构化 `OtelError`（`InvalidInput`、`InvalidConfig`、`Parse`、`LimitExceeded`、`Internal`），实现 `Eq` 与 `ToString`。
 - **W3C Trace Context Level 1（`traceparent` 与 `tracestate`）**：
   - `TraceId`（16 字节 / 32 位小写十六进制，拒绝全零，通过 `std.rand` 使用 CSPRNG 生成）
   - `SpanId`（8 字节 / 16 位小写十六进制，拒绝全零，通过 `std.rand` 使用 CSPRNG 生成）
