@@ -46,12 +46,23 @@ fun ParseHexU64Lower(s: String, start: I64, len: I64) -> U64 ! OtelError {
 	.Ok(acc)
 }
 
-fun AppendHexU64(sb: StringBuilder, v: U64) {
-	var shift: I64 = 60
-	for shift >= 0 {
-		sb.AppendByte(LowerHexChar(v >> (shift as U64)))
-		shift -= 4
+const HEX_LOWER_BYTES: Slice[U8] = b"0123456789abcdef"
+
+@NoGC
+fun WriteHexU64ToSlice(buf: Slice[U8], off: I64, v: U64) {
+	// SAFETY: callers always pass a buffer with `buf.Len() - off >= 16`.
+	var i: I64 = 0
+	for i < 16 {
+		let shift = (60 - i * 4) as U64
+		buf[off + i] = HEX_LOWER_BYTES[((v >> shift) & 0xFu64) as I64]
+		i += 1
 	}
+}
+
+fun AppendHexU64(sb: StringBuilder, v: U64) {
+	let buf = Array[U8, 16].Zero()
+	WriteHexU64ToSlice(buf.AsSlice(), 0, v)
+	sb.AppendSlice(buf.AsSlice())
 }
 
 fun TrimHttpOws(s: String) -> String {
@@ -252,10 +263,10 @@ def TraceId {
 	/// Returns the 32-character lowercase hexadecimal representation.
 
 	pub fun ToHex(self) -> String {
-		let sb = StringBuilder.New()
-		AppendHexU64(sb, self.hi)
-		AppendHexU64(sb, self.lo)
-		sb.Build()
+		let buf = Array[U8, 32].Zero()
+		WriteHexU64ToSlice(buf.AsSlice(), 0, self.hi)
+		WriteHexU64ToSlice(buf.AsSlice(), 16, self.lo)
+		String.FromBytes(buf.AsSlice())
 	}
 
 	/// Returns the 16 big-endian bytes of this `TraceId`.
@@ -358,9 +369,9 @@ def SpanId {
 	/// Returns the 16-character lowercase hexadecimal representation.
 
 	pub fun ToHex(self) -> String {
-		let sb = StringBuilder.New()
-		AppendHexU64(sb, self.val)
-		sb.Build()
+		let buf = Array[U8, 16].Zero()
+		WriteHexU64ToSlice(buf.AsSlice(), 0, self.val)
+		String.FromBytes(buf.AsSlice())
 	}
 
 	/// Returns the 8 big-endian bytes of this `SpanId`.

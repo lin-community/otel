@@ -421,14 +421,19 @@ pub fun ParseTraceparent(header: String) -> SpanContext ! OtelError {
 
 /// Formats a `SpanContext` as a W3C Trace Context version `00` `traceparent` header value.
 pub fun FormatTraceparent(ctx: SpanContext) -> String {
-	let sb = StringBuilder.New()
-	sb.Append("00-")
-	sb.Append(ctx.traceId.ToHex())
-	sb.AppendByte(b'-')
-	sb.Append(ctx.spanId.ToHex())
-	sb.AppendByte(b'-')
-	sb.Append(ctx.traceFlags.ToHex())
-	sb.Build()
+	var buf = Array[U8, 55].Zero()
+	buf[0] = b'0'
+	buf[1] = b'0'
+	buf[2] = b'-'
+	WriteHexU64ToSlice(buf.AsSlice(), 3, ctx.traceId.HighU64())
+	WriteHexU64ToSlice(buf.AsSlice(), 19, ctx.traceId.LowU64())
+	buf[35] = b'-'
+	WriteHexU64ToSlice(buf.AsSlice(), 36, ctx.spanId.AsU64())
+	buf[52] = b'-'
+	let f = ctx.traceFlags.bits as I64
+	buf[53] = HEX_LOWER_BYTES[(f >> 4) & 0xF]
+	buf[54] = HEX_LOWER_BYTES[f & 0xF]
+	String.FromBytes(buf.AsSlice())
 }
 
 /// Injects W3C `traceparent` (and `tracestate` if non-empty) headers into `headers` when `ctx` is valid.
