@@ -36,22 +36,30 @@ fun IsTraceStateKeyChar(b: U8) -> Bool {
 /// Validates a W3C `tracestate` key (simple key or `tenant@system` multi-tenant key).
 pub fun ValidateTraceStateKey(key: String) -> Bool {
 	let n = key.Len()
-	if n == 0 || n > 256 { return false }
+	if n == 0 || n > 256 {
+		return false
+	}
 	var atIdx: I64 = -1
 	var i = 0
 	for i < n {
 		if key.ByteAt(i) == b'@' {
-			if atIdx >= 0 { return false }
+			if atIdx >= 0 {
+				return false
+			}
 			atIdx = i
 		}
 		i += 1
 	}
 	if atIdx < 0 {
 		// Simple key: lcalpha 0*255(lcalpha / DIGIT / "_" / "-" / "*" / "/")
-		if !IsLowerAlpha(key.ByteAt(0)) { return false }
+		if !IsLowerAlpha(key.ByteAt(0)) {
+			return false
+		}
 		var j = 1
 		for j < n {
-			if !IsTraceStateKeyChar(key.ByteAt(j)) { return false }
+			if !IsTraceStateKeyChar(key.ByteAt(j)) {
+				return false
+			}
 			j += 1
 		}
 		return true
@@ -63,17 +71,25 @@ pub fun ValidateTraceStateKey(key: String) -> Bool {
 		return false
 	}
 	let t0 = key.ByteAt(0)
-	if !IsLowerAlpha(t0) && !IsDigitByte(t0) { return false }
+	if !IsLowerAlpha(t0) && !IsDigitByte(t0) {
+		return false
+	}
 	var ti = 1
 	for ti < tenantLen {
-		if !IsTraceStateKeyChar(key.ByteAt(ti)) { return false }
+		if !IsTraceStateKeyChar(key.ByteAt(ti)) {
+			return false
+		}
 		ti += 1
 	}
 	let s0 = key.ByteAt(atIdx + 1)
-	if !IsLowerAlpha(s0) { return false }
+	if !IsLowerAlpha(s0) {
+		return false
+	}
 	var si = atIdx + 2
 	for si < n {
-		if !IsTraceStateKeyChar(key.ByteAt(si)) { return false }
+		if !IsTraceStateKeyChar(key.ByteAt(si)) {
+			return false
+		}
 		si += 1
 	}
 	true
@@ -82,11 +98,15 @@ pub fun ValidateTraceStateKey(key: String) -> Bool {
 /// Validates a W3C `tracestate` value (`0*255(chr) nblk-chr`, excluding `,` and `=`).
 pub fun ValidateTraceStateValue(val: String) -> Bool {
 	let n = val.Len()
-	if n == 0 || n > 256 { return false }
+	if n == 0 || n > 256 {
+		return false
+	}
 	var i = 0
 	for i < n {
 		let b = val.ByteAt(i)
-		if b < 0x20 || b > 0x7E || b == b',' || b == b'=' { return false }
+		if b < 0x20 || b > 0x7E || b == b',' || b == b'=' {
+			return false
+		}
 		i += 1
 	}
 	// Last byte must be nblk-chr (cannot be 0x20 space)
@@ -108,7 +128,11 @@ def TraceState {
 	/// Parses a W3C `tracestate` HTTP header value with strict key, value, duplicate, and size validation.
 
 	pub fun Parse(header: String) -> TraceState ! OtelError {
-		let entries: List[TraceStateEntry] = List[TraceStateEntry].WithCapacity(if header.Len() / 8 < MAX_TRACESTATE_ENTRIES { header.Len() / 8 } else { MAX_TRACESTATE_ENTRIES })
+		let entries: List[TraceStateEntry] = List[TraceStateEntry].WithCapacity(if header.Len() / 8 < MAX_TRACESTATE_ENTRIES {
+			header.Len() / 8
+		} else {
+			MAX_TRACESTATE_ENTRIES
+		})
 		let seen: Map[String, Bool] = [:]
 		let n = header.Len()
 		var start = 0
@@ -180,7 +204,9 @@ def TraceState {
 	pub fun Get(self, key: String) -> ?String {
 		var i = 0
 		for i < self.entries.Len() {
-			if self.entries[i].key == key { return .Some(self.entries[i].value) }
+			if self.entries[i].key == key {
+				return .Some(self.entries[i].value)
+			}
 			i += 1
 		}
 		.None
@@ -195,7 +221,11 @@ def TraceState {
 		if !ValidateTraceStateValue(value) {
 			return .Err(OtelError.New(.InvalidInput, "otel: invalid tracestate value for key: " + key))
 		}
-		let next: List[TraceStateEntry] = List[TraceStateEntry].WithCapacity(if self.entries.Len() + 1 < MAX_TRACESTATE_ENTRIES { self.entries.Len() + 1 } else { MAX_TRACESTATE_ENTRIES })
+		let next: List[TraceStateEntry] = List[TraceStateEntry].WithCapacity(if self.entries.Len() + 1 < MAX_TRACESTATE_ENTRIES {
+			self.entries.Len() + 1
+		} else {
+			MAX_TRACESTATE_ENTRIES
+		})
 		next.Push(TraceStateEntry{ key: key; value: value })
 		var i = 0
 		for i < self.entries.Len() && next.Len() < MAX_TRACESTATE_ENTRIES {
@@ -226,7 +256,9 @@ def TraceState {
 	/// Formats this `TraceState` as a W3C `tracestate` HTTP header string.
 
 	pub fun Format(self) -> String {
-		if self.entries.Len() == 0 { return "" }
+		if self.entries.Len() == 0 {
+			return ""
+		}
 		let sb = StringBuilder.New()
 		var i = 0
 		for i < self.entries.Len() {
@@ -244,10 +276,14 @@ def TraceState {
 
 def TraceState: Eq, ToString {
 	pub fun Eq(self, other: TraceState) -> Bool {
-		if self.entries.Len() != other.entries.Len() { return false }
+		if self.entries.Len() != other.entries.Len() {
+			return false
+		}
 		var i = 0
 		for i < self.entries.Len() {
-			if self.entries[i] != other.entries[i] { return false }
+			if self.entries[i] != other.entries[i] {
+				return false
+			}
 			i += 1
 		}
 		true
@@ -285,7 +321,13 @@ def SpanContext {
 
 	/// Constructs a `SpanContext` with explicit fields.
 
-	pub fun New(traceId: TraceId, spanId: SpanId, traceFlags: TraceFlags, traceState: TraceState, isRemote: Bool) -> SpanContext {
+	pub fun New(
+		traceId: TraceId,
+		spanId: SpanId,
+		traceFlags: TraceFlags,
+		traceState: TraceState,
+		isRemote: Bool,
+	) -> SpanContext {
 		SpanContext{
 			traceId: traceId
 			spanId: spanId
@@ -328,7 +370,9 @@ def SpanContext {
 
 def SpanContext: Eq {
 	pub fun Eq(self, other: SpanContext) -> Bool {
-		self.traceId == other.traceId && self.spanId == other.spanId && self.traceFlags == other.traceFlags && self.traceState == other.traceState && self.isRemote == other.isRemote
+		self.traceId == other.traceId && self.spanId == other.spanId &&
+			self.traceFlags == other.traceFlags && self.traceState == other.traceState &&
+			self.isRemote == other.isRemote
 	}
 }
 
@@ -340,7 +384,9 @@ def SpanContext: Eq {
 pub fun ParseTraceparent(header: String) -> SpanContext ! OtelError {
 	let s = TrimHttpOws(header)
 	let n = s.Len()
-	if n < 55 { return .Err(OtelError.New(.Parse, "otel: traceparent too short")) }
+	if n < 55 {
+		return .Err(OtelError.New(.Parse, "otel: traceparent too short"))
+	}
 	if s.ByteAt(2) != b'-' || s.ByteAt(35) != b'-' || s.ByteAt(52) != b'-' {
 		return .Err(OtelError.New(.Parse, "otel: traceparent has invalid '-' delimiters"))
 	}
@@ -363,7 +409,7 @@ pub fun ParseTraceparent(header: String) -> SpanContext ! OtelError {
 	let traceId = try TraceId.FromHex(s[3..35])
 	let spanId = try SpanId.FromHex(s[36..52])
 	let flagsU64 = try ParseHexU64Lower(s, 53, 2)
-	let flags = TraceFlags.FromByte((flagsU64 & 0xFF as U64) as U8)
+	let flags = TraceFlags.FromByte((flagsU64 & (0xFF as U64)) as U8)
 	.Ok(SpanContext{
 		traceId: traceId
 		spanId: spanId
@@ -387,7 +433,9 @@ pub fun FormatTraceparent(ctx: SpanContext) -> String {
 
 /// Injects W3C `traceparent` (and `tracestate` if non-empty) headers into `headers` when `ctx` is valid.
 pub fun InjectHeaders(ctx: SpanContext, headers: Map[String, String]) {
-	if !ctx.IsValid() { return }
+	if !ctx.IsValid() {
+		return
+	}
 	headers.Set("traceparent", FormatTraceparent(ctx))
 	if !ctx.traceState.IsEmpty() {
 		headers.Set("tracestate", ctx.traceState.Format())
@@ -396,7 +444,9 @@ pub fun InjectHeaders(ctx: SpanContext, headers: Map[String, String]) {
 
 fun LookupHeaderCI(headers: Map[String, String], target: String) -> ?String {
 	for k, v in headers {
-		if AsciiEqIgnoreCase(k, target) { return .Some(v) }
+		if AsciiEqIgnoreCase(k, target) {
+			return .Some(v)
+		}
 	}
 	.None
 }

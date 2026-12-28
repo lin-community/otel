@@ -245,14 +245,20 @@ def Sampler {
 	/// Parent-based sampling: when `parentCtx` is valid, its sampled flag is inherited
 	/// regardless of the configured sampler. Otherwise the sampler policy is applied.
 	pub fun ShouldSample(self, parentCtx: SpanContext, traceId: TraceId) -> Bool {
-		if parentCtx.IsValid() { return parentCtx.IsSampled() }
+		if parentCtx.IsValid() {
+			return parentCtx.IsSampled()
+		}
 		match self {
 			.AlwaysOn => true
 			.AlwaysOff => false
 			.TraceIdRatio(ratio) => {
-				if ratio != ratio || ratio <= 0.0 { return false }
-				if ratio >= 1.0 { return true }
-				let hi53 = (traceId.LowU64() >> 11 as U64) as F64
+				if ratio != ratio || ratio <= 0.0 {
+					return false
+				}
+				if ratio >= 1.0 {
+					return true
+				}
+				let hi53 = (traceId.LowU64() >> (11 as U64)) as F64
 				let frac = hi53 / 9007199254740992.0
 				frac < ratio
 			}
@@ -313,14 +319,14 @@ def MemorySpanExporter {
 	/// Appends a batch of completed spans to the in-memory store.
 
 	pub fun Export(self, spans: List[SpanData]) {
-		self.mu.With((st) => {
-			var cur = *st
+		self.mu.With { st =>
+			let cur = *st
 			if spans.Len() > 0 {
 				cur.spans.Reserve(spans.Len())
 				cur.spans.AppendAll(spans)
 			}
 			*st = cur
-		})
+		}
 	}
 
 	/// Returns a snapshot copy of all exported spans.
@@ -328,11 +334,11 @@ def MemorySpanExporter {
 	pub fun Spans(self) -> List[SpanData] {
 		let empty: List[SpanData] = []
 		let out = box SpanDataListSlot{ val: empty }
-		self.mu.With((st) => {
+		self.mu.With { st =>
 			let copy: List[SpanData] = List[SpanData].WithCapacity(st.spans.Len())
 			copy.AppendAll(st.spans)
 			out.val = copy
-		})
+		}
 		out.val
 	}
 
@@ -340,9 +346,9 @@ def MemorySpanExporter {
 
 	pub fun Len(self) -> I64 {
 		let out = box TraceI64Slot{ val: 0 }
-		self.mu.With((st) => {
+		self.mu.With { st =>
 			out.val = st.spans.Len()
-		})
+		}
 		out.val
 	}
 
@@ -351,22 +357,22 @@ def MemorySpanExporter {
 	pub fun Drain(self) -> List[SpanData] {
 		let empty: List[SpanData] = []
 		let out = box SpanDataListSlot{ val: empty }
-		self.mu.With((st) => {
+		self.mu.With { st =>
 			var cur = *st
 			out.val = cur.spans
 			cur.spans = []
 			*st = cur
-		})
+		}
 		out.val
 	}
 
 	/// Clears all stored spans.
 
 	pub fun Reset(self) {
-		self.mu.With((st) => {
+		self.mu.With { st =>
 			var cur = *st
 			cur.spans = []
 			*st = cur
-		})
+		}
 	}
 }

@@ -147,7 +147,23 @@ fun TestW3cTraceparentValidAndInvalidVectors(t: ^testing.Test) {
 	}
 
 	// Official W3C invalid vectors
-	let invalidVectors: List[String] = ["", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-0", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-extra", "ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01", "00-00000000000000000000000000000000-00f067aa0ba902b7-01", "00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01", "00-4BF92F3577B34DA6A3CE929D0E0E4736-00f067aa0ba902b7-01", "00-4bf92f3577b34da6a3ce929d0e0e4736-00F067AA0BA902B7-01", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-0F", "00_4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01", "00-4bf92f3577b34da6a3ce929d0e0e473g-00f067aa0ba902b7-01", "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-", "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01x", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01\n", "00-4bf92f3577b34da6a3ce929d0e0e4736 00f067aa0ba902b7-01"]
+	let invalidVectors: List[String] = [
+		"",
+		"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-0",
+		"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-extra",
+		"ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+		"00-00000000000000000000000000000000-00f067aa0ba902b7-01",
+		"00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01",
+		"00-4BF92F3577B34DA6A3CE929D0E0E4736-00f067aa0ba902b7-01",
+		"00-4bf92f3577b34da6a3ce929d0e0e4736-00F067AA0BA902B7-01",
+		"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-0F",
+		"00_4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+		"00-4bf92f3577b34da6a3ce929d0e0e473g-00f067aa0ba902b7-01",
+		"01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-",
+		"01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01x",
+		"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01\n",
+		"00-4bf92f3577b34da6a3ce929d0e0e4736 00f067aa0ba902b7-01",
+	]
 	var i = 0
 	for i < invalidVectors.Len() {
 		if let .Ok(_) = ParseTraceparent(invalidVectors[i]) {
@@ -191,7 +207,10 @@ fun TestW3cTraceStateAndHeaderPropagation(t: ^testing.Test) {
 	}
 
 	// Invalid tracestate header vectors
-	let badStates: List[String] = ["Upper=1", "1bad=1", "a@b@c=1", "a@=1", "@sys=1", "a=tab\tinside", "a=bad=eq", "a=1,a=2", "noequals", "k="]
+	let badStates: List[String] = [
+		"Upper=1", "1bad=1", "a@b@c=1", "a@=1", "@sys=1", "a=tab\tinside", "a=bad=eq", "a=1,a=2",
+		"noequals", "k=",
+	]
 	var bi = 0
 	for bi < badStates.Len() {
 		if let .Ok(_) = TraceState.Parse(badStates[bi]) {
@@ -246,7 +265,10 @@ fun TestW3cTraceStateAndHeaderPropagation(t: ^testing.Test) {
 
 @Test
 fun TestAttributesAndResource(t: ^testing.Test) {
-	let res = Resource.New("checkout-api").WithServiceVersion("1.2.3").WithAttribute(Attribute.Str("deployment.environment", "prod")).WithAttribute(Attribute.Int("process.pid", 4242))
+	let res = Resource.New("checkout-api")
+		.WithServiceVersion("1.2.3")
+		.WithAttribute(Attribute.Str("deployment.environment", "prod"))
+		.WithAttribute(Attribute.Int("process.pid", 4242))
 
 	t.Equal(res.ServiceName(), "checkout-api")
 	t.Equal(res.ServiceVersion(), "1.2.3")
@@ -258,7 +280,8 @@ fun TestAttributesAndResource(t: ^testing.Test) {
 	t.Equal(merged.ServiceVersion(), "1.2.3")
 	t.Assert(merged.Get("canary") == .Some(AttrValue.Bool(true)), "merged attr")
 
-	let scope = InstrumentationScope.New("lin.http.server", "0.1.0").WithAttribute(Attribute.Str("layer", "edge"))
+	let scope = InstrumentationScope.New("lin.http.server", "0.1.0")
+		.WithAttribute(Attribute.Str("layer", "edge"))
 	t.Equal(scope.name, "lin.http.server")
 	t.Equal(scope.version, "0.1.0")
 	t.Equal(scope.attributes.Len(), 1)
@@ -281,7 +304,13 @@ fun TestTracingLifecycleAndParentChildPropagation(t: ^testing.Test) {
 	incomingHdrs.Set("Tracestate", "vendor=abc")
 	let parentCtx = ExtractHeaders(incomingHdrs)
 
-	let serverOpts = SpanOptions.Default().WithKind(SpanKind.Server).WithAttributes([Attribute.Str("http.request.method", "POST"), Attribute.Int("http.response.status_code", 201)]).WithStartTimeUnixNanos(1710000000000000000)
+	let serverOpts = SpanOptions.Default()
+		.WithKind(SpanKind.Server)
+		.WithAttributes([
+			Attribute.Str("http.request.method", "POST"),
+			Attribute.Int("http.response.status_code", 201),
+		])
+		.WithStartTimeUnixNanos(1710000000000000000)
 
 	let serverSpan = tracer.StartSpanFromContextWithOptions("POST /orders", parentCtx, serverOpts)
 	t.Assert(serverSpan.IsRecording(), "server span should be recording")
@@ -289,7 +318,11 @@ fun TestTracingLifecycleAndParentChildPropagation(t: ^testing.Test) {
 	t.Equal(serverSpan.Context().traceState.Format(), "vendor=abc")
 
 	// Start child client span
-	let childSpan = tracer.StartChildSpanWithOptions("SELECT orders", serverSpan, SpanOptions.Default().WithKind(SpanKind.Client).WithStartTimeUnixNanos(1710000000010000000))
+	let childSpan = tracer.StartChildSpanWithOptions(
+		"SELECT orders",
+		serverSpan,
+		SpanOptions.Default().WithKind(SpanKind.Client).WithStartTimeUnixNanos(1710000000010000000),
+	)
 	childSpan.SetAttribute(Attribute.Str("db.system", "postgresql"))
 	childSpan.AddEventAt("cache.miss", 1710000000015000000, [Attribute.Str("cache.key", "order:99")])
 	childSpan.RecordError("connection reset")
@@ -333,7 +366,9 @@ fun TestTracingLifecycleAndParentChildPropagation(t: ^testing.Test) {
 fun TestSamplersAndBatchQueueing(t: ^testing.Test) {
 	// AlwaysOff drops all spans
 	let memOff = MemorySpanExporter.New()
-	let tpOff = TracerProvider.New(Resource.New("svc")).WithSampler(Sampler.AlwaysOff).WithMemoryExporter(memOff)
+	let tpOff = TracerProvider.New(Resource.New("svc"))
+		.WithSampler(Sampler.AlwaysOff)
+		.WithMemoryExporter(memOff)
 	let trOff = tpOff.Tracer("t")
 	let spOff = trOff.StartSpan("dropped")
 	t.Assert(!spOff.IsRecording(), "AlwaysOff span not recording")
@@ -368,7 +403,9 @@ fun TestSamplersAndBatchQueueing(t: ^testing.Test) {
 	t.Assert(sampledCount > 60 && sampledCount < 140, "50% ratio should sample roughly half")
 
 	// Queueing, maxQueueSize, and batch FlushWith
-	let tpBatch = TracerProvider.New(Resource.New("batch-svc")).WithMaxBatchSize(2).WithMaxQueueSize(3)
+	let tpBatch = TracerProvider.New(Resource.New("batch-svc"))
+		.WithMaxBatchSize(2)
+		.WithMaxQueueSize(3)
 	let trBatch = tpBatch.Tracer("batch")
 	var k = 0
 	for k < 5 {
@@ -421,9 +458,12 @@ fun TestMetricsSdkAggregation(t: ^testing.Test) {
 	reqs.Inc([Attribute.Str("method", "GET"), Attribute.Int("status", 200)])
 	reqs.Add(4.0, [Attribute.Int("status", 200), Attribute.Str("method", "GET")])
 	reqs.Add(-10.0, [Attribute.Str("method", "GET"), Attribute.Int("status", 200)])
-	var zero = 0.0
+	let zero = 0.0
 	reqs.Add(zero / zero, [Attribute.Str("method", "GET"), Attribute.Int("status", 200)])
-	t.Assert(ApproxEq(reqs.Get([Attribute.Str("method", "GET"), Attribute.Int("status", 200)]), 5.0, 1e-9), "counter sum == 5")
+	t.Assert(
+		ApproxEq(reqs.Get([Attribute.Str("method", "GET"), Attribute.Int("status", 200)]), 5.0, 1e-9),
+		"counter sum == 5",
+	)
 
 	// UpDownCounter
 	active.Add(3.0, [Attribute.Str("route", "/items")])
@@ -500,35 +540,50 @@ fun TestOtlpJsonGoldenSchema(t: ^testing.Test) {
 	let sp = SpanData{
 		context: SpanContext.New(tid, sid, TraceFlags.Sampled(), ts, false)
 		parentSpanId: SpanId.Zero()
-		name: "GET \"/items\""
+		name: #"GET "/items""#
 		kind: SpanKind.Server
 		startTimeUnixNanos: 1710000000000000000
 		endTimeUnixNanos: 1710000000050000000
-		attributes: [Attribute.Str("http.method", "GET"), Attribute.Bool("http.tls", true), Attribute.Int("http.status", 200), Attribute.Float("sample.rate", 0.5), Attribute.StrArray("tags", ["a", "b"]), Attribute.IntArray("ports", [80, 443])]
+		attributes: [
+			Attribute.Str("http.method", "GET"),
+			Attribute.Bool("http.tls", true),
+			Attribute.Int("http.status", 200),
+			Attribute.Float("sample.rate", 0.5),
+			Attribute.StrArray("tags", ["a", "b"]),
+			Attribute.IntArray("ports", [80, 443]),
+		]
 		events: [SpanEvent.New("started", 1710000000010000000, [Attribute.Str("phase", "init")])]
-		links: [SpanLink.New(SpanContext.New(tid, linkSid, TraceFlags.Sampled(), TraceState.Empty(), true), [])]
+		links: [
+			SpanLink.New(SpanContext.New(tid, linkSid, TraceFlags.Sampled(), TraceState.Empty(), true), []),
+		]
 		status: SpanStatus.Error("boom")
 		resource: res
 		scope: scope
 	}
 
 	let traceJson = EncodeTracesJson([sp])
-	t.Assert(traceJson.Contains("\"resourceSpans\":["), "has resourceSpans")
-	t.Assert(traceJson.Contains("\"scopeSpans\":["), "has scopeSpans")
-	t.Assert(traceJson.Contains("\"traceId\":\"0102030405060708090a0b0c0d0e0f10\""), "hex traceId")
-	t.Assert(traceJson.Contains("\"spanId\":\"1112131415161718\""), "hex spanId")
-	t.Assert(!traceJson.Contains("\"parentSpanId\""), "root span omits parentSpanId")
-	t.Assert(traceJson.Contains("\"traceState\":\"rojo=1\""), "traceState encoded")
-	t.Assert(traceJson.Contains("\"name\":\"GET \\\"/items\\\"\""), "escaped span name")
-	t.Assert(traceJson.Contains("\"kind\":2"), "SERVER kind == 2")
-	t.Assert(traceJson.Contains("\"startTimeUnixNano\":\"1710000000000000000\""), "uint64 start as string")
-	t.Assert(traceJson.Contains("\"endTimeUnixNano\":\"1710000000050000000\""), "uint64 end as string")
-	t.Assert(traceJson.Contains("{\"key\":\"http.status\",\"value\":{\"intValue\":\"200\"}}"), "int64 AnyValue as string")
-	t.Assert(traceJson.Contains("{\"key\":\"http.tls\",\"value\":{\"boolValue\":true}}"), "bool AnyValue")
-	t.Assert(traceJson.Contains("{\"key\":\"sample.rate\",\"value\":{\"doubleValue\":0.5}}"), "double AnyValue")
-	t.Assert(traceJson.Contains("{\"key\":\"tags\",\"value\":{\"arrayValue\":{\"values\":[{\"stringValue\":\"a\"},{\"stringValue\":\"b\"}]}}}"), "str array AnyValue")
-	t.Assert(traceJson.Contains("{\"key\":\"ports\",\"value\":{\"arrayValue\":{\"values\":[{\"intValue\":\"80\"},{\"intValue\":\"443\"}]}}}"), "int array AnyValue")
-	t.Assert(traceJson.Contains("\"status\":{\"code\":2,\"message\":\"boom\"}"), "error status")
+	t.Assert(traceJson.Contains(#""resourceSpans":["#), "has resourceSpans")
+	t.Assert(traceJson.Contains(#""scopeSpans":["#), "has scopeSpans")
+	t.Assert(traceJson.Contains(#""traceId":"0102030405060708090a0b0c0d0e0f10""#), "hex traceId")
+	t.Assert(traceJson.Contains(#""spanId":"1112131415161718""#), "hex spanId")
+	t.Assert(!traceJson.Contains(#""parentSpanId""#), "root span omits parentSpanId")
+	t.Assert(traceJson.Contains(#""traceState":"rojo=1""#), "traceState encoded")
+	t.Assert(traceJson.Contains(#""name":"GET \"/items\"""#), "escaped span name")
+	t.Assert(traceJson.Contains(#""kind":2"#), "SERVER kind == 2")
+	t.Assert(traceJson.Contains(#""startTimeUnixNano":"1710000000000000000""#), "uint64 start as string")
+	t.Assert(traceJson.Contains(#""endTimeUnixNano":"1710000000050000000""#), "uint64 end as string")
+	t.Assert(traceJson.Contains(#"{"key":"http.status","value":{"intValue":"200"}}"#), "int64 AnyValue as string")
+	t.Assert(traceJson.Contains(#"{"key":"http.tls","value":{"boolValue":true}}"#), "bool AnyValue")
+	t.Assert(traceJson.Contains(#"{"key":"sample.rate","value":{"doubleValue":0.5}}"#), "double AnyValue")
+	t.Assert(
+		traceJson.Contains(#"{"key":"tags","value":{"arrayValue":{"values":[{"stringValue":"a"},{"stringValue":"b"}]}}}"#),
+		"str array AnyValue",
+	)
+	t.Assert(
+		traceJson.Contains(#"{"key":"ports","value":{"arrayValue":{"values":[{"intValue":"80"},{"intValue":"443"}]}}}"#),
+		"int array AnyValue",
+	)
+	t.Assert(traceJson.Contains(#""status":{"code":2,"message":"boom"}"#), "error status")
 
 	// Metrics golden schema
 	let mp = MeterProvider.NewWithStartTime(res, 1710000000000000000)
@@ -538,15 +593,18 @@ fun TestOtlpJsonGoldenSchema(t: ^testing.Test) {
 	meter.HistogramWithBounds("rpc.ms", "Latency", "ms", [10.0, 50.0]).Record(25.0, [])
 
 	let metricsJson = EncodeMetricsJson(mp.CollectMetricsAt(1710000005000000000))
-	t.Assert(metricsJson.Contains("\"resourceMetrics\":["), "has resourceMetrics")
-	t.Assert(metricsJson.Contains("\"scopeMetrics\":["), "has scopeMetrics")
-	t.Assert(metricsJson.Contains("\"sum\":{\"dataPoints\":["), "has sum")
-	t.Assert(metricsJson.Contains("\"aggregationTemporality\":2,\"isMonotonic\":true"), "cumulative monotonic sum")
-	t.Assert(metricsJson.Contains("\"gauge\":{\"dataPoints\":["), "has gauge")
-	t.Assert(metricsJson.Contains("\"histogram\":{\"dataPoints\":["), "has histogram")
-	t.Assert(metricsJson.Contains("\"count\":\"1\""), "histogram count as string")
-	t.Assert(metricsJson.Contains("\"bucketCounts\":[\"0\",\"1\",\"0\"]"), "histogram bucketCounts as string array")
-	t.Assert(metricsJson.Contains("\"explicitBounds\":[10,50]") || metricsJson.Contains("\"explicitBounds\":[10.0,50.0]"), "histogram explicitBounds")
+	t.Assert(metricsJson.Contains(#""resourceMetrics":["#), "has resourceMetrics")
+	t.Assert(metricsJson.Contains(#""scopeMetrics":["#), "has scopeMetrics")
+	t.Assert(metricsJson.Contains(#""sum":{"dataPoints":["#), "has sum")
+	t.Assert(metricsJson.Contains(#""aggregationTemporality":2,"isMonotonic":true"#), "cumulative monotonic sum")
+	t.Assert(metricsJson.Contains(#""gauge":{"dataPoints":["#), "has gauge")
+	t.Assert(metricsJson.Contains(#""histogram":{"dataPoints":["#), "has histogram")
+	t.Assert(metricsJson.Contains(#""count":"1""#), "histogram count as string")
+	t.Assert(metricsJson.Contains(#""bucketCounts":["0","1","0"]"#), "histogram bucketCounts as string array")
+	t.Assert(
+		metricsJson.Contains(#""explicitBounds":[10,50]"#) || metricsJson.Contains(#""explicitBounds":[10.0,50.0]"#),
+		"histogram explicitBounds",
+	)
 }
 
 @Test
@@ -633,7 +691,10 @@ fun TestP0ParentBasedSamplingAndShutdownFlushSemantics(t: ^testing.Test) {
 @Test
 fun TestP0JsonUnicodeEscapesAndInvalidResponse(t: ^testing.Test) {
 	// OT-3: \uXXXX (including surrogate pairs), \b, \f decode correctly.
-	match ParseOtlpPartialSuccess("{\"partialSuccess\":{\"rejectedSpans\":\"2\",\"errorMessage\":\"bad \\u4e2d\\u6587\"}}", "rejectedSpans") {
+	match ParseOtlpPartialSuccess(
+		#"{"partialSuccess":{"rejectedSpans":"2","errorMessage":"bad \u4e2d\u6587"}}"#,
+		"rejectedSpans",
+	) {
 		.Ok(ps) => {
 			t.Assert(ps.hasPartial, "expected partialSuccess")
 			t.Equal(ps.rejectedCount, 2)
@@ -641,12 +702,12 @@ fun TestP0JsonUnicodeEscapesAndInvalidResponse(t: ^testing.Test) {
 		}
 		.Err(e) => t.Fail("unicode parse failed: " + e)
 	}
-	match ParseOtlpPartialSuccess("{\"partialSuccess\":{\"rejectedSpans\":1,\"errorMessage\":\"\\uD83D\\uDE00\"}}", "rejectedSpans") {
+	match ParseOtlpPartialSuccess(#"{"partialSuccess":{"rejectedSpans":1,"errorMessage":"\uD83D\uDE00"}}"#, "rejectedSpans") {
 		.Ok(ps) => t.Equal(ps.errorMessage, "😀")
 		.Err(e) => t.Fail("surrogate pair parse failed: " + e)
 	}
-	match ParseOtlpPartialSuccess("{\"partialSuccess\":{\"rejectedSpans\":1,\"errorMessage\":\"a\\bb\\fc\"}}", "rejectedSpans") {
-		.Ok(ps) => t.Assert(ps.errorMessage.Len() == 5, "expected 5 bytes for a\\bb\\fc")
+	match ParseOtlpPartialSuccess(#"{"partialSuccess":{"rejectedSpans":1,"errorMessage":"a\bb\fc"}}"#, "rejectedSpans") {
+		.Ok(ps) => t.Assert(ps.errorMessage.Len() == 5, #"expected 5 bytes for a\bb\fc"#)
 		.Err(e) => t.Fail("control escape parse failed: " + e)
 	}
 	// Invalid JSON must return an error instead of silently succeeding.
@@ -654,7 +715,7 @@ fun TestP0JsonUnicodeEscapesAndInvalidResponse(t: ^testing.Test) {
 		.Ok(_) => t.Fail("invalid JSON must fail")
 		.Err(e) => t.Assert(e.Len() > 0, "expected parse error message")
 	}
-	match ParseOtlpPartialSuccess("{\"partialSuccess\":{\"rejectedSpans\":1}} trailing", "rejectedSpans") {
+	match ParseOtlpPartialSuccess(#"{"partialSuccess":{"rejectedSpans":1}} trailing"#, "rejectedSpans") {
 		.Ok(_) => t.Fail("trailing data must fail")
 		.Err(_) => {}
 	}
@@ -662,7 +723,7 @@ fun TestP0JsonUnicodeEscapesAndInvalidResponse(t: ^testing.Test) {
 		.Ok(ps) => t.Assert(!ps.hasPartial, "empty body is valid with no partialSuccess")
 		.Err(e) => t.Fail("empty body should be accepted: " + e)
 	}
-	match ParseOtlpPartialSuccess("{\"partialSuccess\":{\"rejectedSpans\":1,\"errorMessage\":\"\\uZZZZ\"}}", "rejectedSpans") {
+	match ParseOtlpPartialSuccess(#"{"partialSuccess":{"rejectedSpans":1,"errorMessage":"\uZZZZ"}}"#, "rejectedSpans") {
 		.Ok(_) => t.Fail("invalid unicode escape must fail")
 		.Err(_) => {}
 	}
@@ -681,7 +742,11 @@ fun TestP0MetricConflictsAndSeriesLimit(t: ^testing.Test) {
 	gauge.Set(5.0, [])
 	t.Equal(meter.ConflictCount(), 1)
 	let conflicts = meter.Conflicts()
-	t.Assert(conflicts.Len() == 1 && conflicts[0] == "otel: metric name 'shared.name' already registered with a different instrument type", "conflict message is canonical and mentions metric name")
+	t.Assert(
+		conflicts.Len() == 1 &&
+			conflicts[0] == "otel: metric name 'shared.name' already registered with a different instrument type",
+		"conflict message is canonical and mentions metric name",
+	)
 	let rm = mp.CollectMetricsAt(1710000001000000000)
 	t.Equal(rm.scopeMetrics.Len(), 1)
 	let metrics = rm.scopeMetrics[0].metrics
@@ -771,7 +836,11 @@ fun TestP0MetricConflictsAndSeriesLimit(t: ^testing.Test) {
 	let dconf = dm.Conflicts()
 	var di: I64 = 0
 	for di < dconf.Len() {
-		let expected = if dconf[di].Contains("all.types") { "otel: metric name 'all.types' already registered with a different instrument type" } else { "otel: metric name 'reverse.types' already registered with a different instrument type" }
+		let expected = if dconf[di].Contains("all.types") {
+			"otel: metric name 'all.types' already registered with a different instrument type"
+		} else {
+			"otel: metric name 'reverse.types' already registered with a different instrument type"
+		}
 		t.Equal(dconf[di], expected)
 		di += 1
 	}
@@ -782,16 +851,16 @@ fun TestP0RandomFallbackObservable(t: ^testing.Test) {
 	// OT-7: fallback path is observable via RandomFallbackCount().
 	ResetRandomFallbackCount()
 	t.Equal(RandomFallbackCount(), 0)
-	let fallback = SecureRandomBytesWith(8, () => .Err("no entropy source"))
+	let fallback = SecureRandomBytesWith(8, => .Err("no entropy source"))
 	t.Equal(fallback.Len(), 8)
 	t.Equal(RandomFallbackCount(), 1)
 
 	let okBytes: List[U8] = [1 as U8, 2 as U8, 3 as U8, 4 as U8, 5 as U8, 6 as U8, 7 as U8, 8 as U8]
-	let direct = SecureRandomBytesWith(8, () => .Ok(okBytes))
+	let direct = SecureRandomBytesWith(8, => .Ok(okBytes))
 	t.Equal(direct.Len(), 8)
 	t.Equal(RandomFallbackCount(), 1)
 
-	let short = SecureRandomBytesWith(8, () => .Ok([1 as U8, 2 as U8]))
+	let short = SecureRandomBytesWith(8, => .Ok([1 as U8, 2 as U8]))
 	t.Equal(short.Len(), 8)
 	t.Equal(RandomFallbackCount(), 2)
 	ResetRandomFallbackCount()
@@ -803,7 +872,7 @@ fun TestOpt7JsonControlEscapesExporterDrainConcurrencyAndNanInf(t: ^testing.Test
 	// OT-OPT-7: AppendJsonStr escapes control chars.
 	let sb = StringBuilder.New()
 	AppendJsonStr(sb, "a\x08b\x0Cc\nd\re\tf\x01")
-	t.Equal(sb.Build(), "\"a\\bb\\fc\\nd\\re\\tf\\u0001\"")
+	t.Equal(sb.Build(), #""a\bb\fc\nd\re\tf\u0001""#)
 
 	// MemorySpanExporter Drain/Reset.
 	let mem = MemorySpanExporter.New()
@@ -928,12 +997,16 @@ fun OptTestSpans(prefix: String, count: I64, res: Resource, scope: Instrumentati
 }
 
 fun OptCountSubstr(s: String, needle: String) -> I64 {
-	if needle.Len() == 0 || s.Len() < needle.Len() { return 0 }
+	if needle.Len() == 0 || s.Len() < needle.Len() {
+		return 0
+	}
 	var count: I64 = 0
 	var pos: I64 = 0
 	for pos < s.Len() {
 		let idx = s.Slice(pos, s.Len()).IndexOf(needle) ?? -1
-		if idx < 0 { break }
+		if idx < 0 {
+			break
+		}
 		count += 1
 		pos += idx + needle.Len()
 	}
@@ -1057,7 +1130,9 @@ fun TestOptLargeQueueCompactionFifoBackpressureAndRequeue(t: ^testing.Test) {
 			firstLen.val = batch.Len()
 			return .Ok(.())
 		}
-		if calls.val == 2 { return .Err("fail-second") }
+		if calls.val == 2 {
+			return .Err("fail-second")
+		}
 		.Ok(.())
 	}) {
 		.Ok(_) => t.Fail("expected FlushWith error on second batch")
@@ -1126,25 +1201,27 @@ fun TestOptLargeBatchEncodeAndRenderRegression(t: ^testing.Test) {
 		endTimeUnixNanos: 1710000000050000000
 		attributes: []
 		events: []
-		links: [SpanLink.New(SpanContext.New(tid, linkSid, TraceFlags.Sampled(), TraceState.Empty(), true), [])]
+		links: [
+			SpanLink.New(SpanContext.New(tid, linkSid, TraceFlags.Sampled(), TraceState.Empty(), true), []),
+		]
 		status: SpanStatus.Error("bad")
 		resource: res
 		scope: scope
 	}
 	let smallJson = EncodeTracesJson([sp])
-	t.Assert(smallJson.Contains("\"traceId\":\"0102030405060708090a0b0c0d0e0f10\""), "root traceId hex")
-	t.Assert(smallJson.Contains("\"spanId\":\"1112131415161718\""), "root spanId hex")
-	t.Assert(smallJson.Contains("\"parentSpanId\":\"2122232425262728\""), "parent spanId hex")
-	t.Assert(smallJson.Contains("\"spanId\":\"3132333435363738\""), "link spanId hex")
-	t.Assert(smallJson.Contains("\"status\":{\"code\":2,\"message\":\"bad\"}"), "status preserved")
+	t.Assert(smallJson.Contains(#""traceId":"0102030405060708090a0b0c0d0e0f10""#), "root traceId hex")
+	t.Assert(smallJson.Contains(#""spanId":"1112131415161718""#), "root spanId hex")
+	t.Assert(smallJson.Contains(#""parentSpanId":"2122232425262728""#), "parent spanId hex")
+	t.Assert(smallJson.Contains(#""spanId":"3132333435363738""#), "link spanId hex")
+	t.Assert(smallJson.Contains(#""status":{"code":2,"message":"bad"}"#), "status preserved")
 
 	// Large single-group batch encode.
 	let large = OptTestSpans("enc-", 512, res, scope)
 	let largeJson = EncodeTracesJson(large)
-	t.Equal(OptCountSubstr(largeJson, "\"traceId\":\""), 512)
-	t.Equal(OptCountSubstr(largeJson, "\"spanId\":\""), 512)
-	t.Assert(largeJson.Contains("\"name\":\"enc-0\""), "first encoded span")
-	t.Assert(largeJson.Contains("\"name\":\"enc-511\""), "last encoded span")
+	t.Equal(OptCountSubstr(largeJson, #""traceId":""#), 512)
+	t.Equal(OptCountSubstr(largeJson, #""spanId":""#), 512)
+	t.Assert(largeJson.Contains(#""name":"enc-0""#), "first encoded span")
+	t.Assert(largeJson.Contains(#""name":"enc-511""#), "last encoded span")
 
 	// Multi-resource / multi-scope grouping avoids cross-resource scope key collisions.
 	let resA = Resource.New("res-a")
@@ -1159,19 +1236,19 @@ fun TestOptLargeBatchEncodeAndRenderRegression(t: ^testing.Test) {
 	mixed.Push(OptTestSpans("AT-", 1, resA, otherScope)[0])
 	mixed.Push(OptTestSpans("BT-", 1, resB, otherScope)[0])
 	let mixedJson = EncodeTracesJson(mixed)
-	t.Equal(OptCountSubstr(mixedJson, "\"resource\":{"), 2)
-	t.Equal(OptCountSubstr(mixedJson, "\"scope\":{"), 4)
-	t.Equal(OptCountSubstr(mixedJson, "\"traceId\":\""), 6)
+	t.Equal(OptCountSubstr(mixedJson, #""resource":{"#), 2)
+	t.Equal(OptCountSubstr(mixedJson, #""scope":{"#), 4)
+	t.Equal(OptCountSubstr(mixedJson, #""traceId":""#), 6)
 	let expectedNames: List[String] = ["A-0", "A-1", "B-0", "B-1", "AT-0", "BT-0"]
 	var ai = 0
 	for ai < expectedNames.Len() {
 		let nm = expectedNames[ai]
-		t.Assert(mixedJson.Contains("\"name\":\"" + nm + "\""), "missing span " + nm)
+		t.Assert(mixedJson.Contains(#""name":""# + nm + "\""), "missing span " + nm)
 		ai += 1
 	}
-	t.Assert(mixedJson.IndexOf("\"A-0\"") ?? -1 < mixedJson.IndexOf("\"A-1\"") ?? -1, "A span order")
-	t.Assert(mixedJson.IndexOf("\"shared.scope\"") ?? -1 < mixedJson.IndexOf("\"other.scope\"") ?? -1, "scope order")
-	t.Assert(mixedJson.IndexOf("\"other.scope\"") ?? -1 < mixedJson.IndexOf("\"B-0\"") ?? -1, "resource group order")
+	t.Assert(mixedJson.IndexOf(#""A-0""#) ?? -1 < mixedJson.IndexOf(#""A-1""#) ?? -1, "A span order")
+	t.Assert(mixedJson.IndexOf(#""shared.scope""#) ?? -1 < mixedJson.IndexOf(#""other.scope""#) ?? -1, "scope order")
+	t.Assert(mixedJson.IndexOf(#""other.scope""#) ?? -1 < mixedJson.IndexOf(#""B-0""#) ?? -1, "resource group order")
 
 	// Large metrics render/collect buffer regression.
 	let mp = MeterProvider.NewWithStartTime(res, 1710000000000000000)
@@ -1184,7 +1261,7 @@ fun TestOptLargeBatchEncodeAndRenderRegression(t: ^testing.Test) {
 	}
 	let rm = mp.CollectMetricsAt(1710000001000000000)
 	let metricsJson = EncodeMetricsJson(rm)
-	t.Equal(OptCountSubstr(metricsJson, "\"asDouble\""), 300)
-	t.Equal(OptCountSubstr(metricsJson, "\"startTimeUnixNano\":\""), 300)
-	t.Assert(metricsJson.Contains("\"name\":\"opt.counter\""), "metric name rendered")
+	t.Equal(OptCountSubstr(metricsJson, #""asDouble""#), 300)
+	t.Equal(OptCountSubstr(metricsJson, #""startTimeUnixNano":""#), 300)
+	t.Assert(metricsJson.Contains(#""name":"opt.counter""#), "metric name rendered")
 }

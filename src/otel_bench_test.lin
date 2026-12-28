@@ -5,7 +5,7 @@ import std.testing
 @Bench
 fun BenchTraceparentParseAndFormat(b: ^testing.Bench) {
 	let header = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
-	b.Iter(() => {
+	b.Iter { =>
 		match ParseTraceparent(header) {
 			.Ok(ctx) => {
 				let out = FormatTraceparent(ctx)
@@ -13,7 +13,7 @@ fun BenchTraceparentParseAndFormat(b: ^testing.Bench) {
 			}
 			.Err(_) => b.Keep(0)
 		}
-	})
+	}
 }
 
 @Bench
@@ -38,7 +38,11 @@ fun BenchEncodeTracesJsonSmallBatch(b: ^testing.Bench) {
 			kind: SpanKind.Server
 			startTimeUnixNanos: 1710000000000000000
 			endTimeUnixNanos: 1710000000050000000
-			attributes: [Attribute.Str("http.method", "GET"), Attribute.Int("http.status_code", 200), Attribute.Bool("cache.hit", false)]
+			attributes: [
+				Attribute.Str("http.method", "GET"),
+				Attribute.Int("http.status_code", 200),
+				Attribute.Bool("cache.hit", false),
+			]
 			events: []
 			links: []
 			status: SpanStatus.Ok
@@ -47,10 +51,10 @@ fun BenchEncodeTracesJsonSmallBatch(b: ^testing.Bench) {
 		})
 		i += 1
 	}
-	b.Iter(() => {
+	b.Iter { =>
 		let json = EncodeTracesJson(spans)
 		b.Keep(json.Len())
-	})
+	}
 }
 
 fun BenchMakeQueueSpans(count: I64) -> List[SpanData] {
@@ -90,24 +94,26 @@ fun BenchMakeQueueSpans(count: I64) -> List[SpanData] {
 fun BenchBatchQueueDrainLarge(b: ^testing.Bench) {
 	let res = Resource.New("bench-queue-svc")
 	let spans = BenchMakeQueueSpans(2048)
-	b.Iter(() => {
+	b.Iter { =>
 		let tp = TracerProvider.New(res).WithMaxBatchSize(64).WithMaxQueueSize(4096)
 		tp.RequeueBatch(spans)
 		var drained: I64 = 0
 		for {
 			let batch = tp.DrainBatch(64)
-			if batch.Len() == 0 { break }
+			if batch.Len() == 0 {
+				break
+			}
 			drained += batch.Len()
 		}
 		b.Keep(drained)
-	})
+	}
 }
 
 @Bench
 fun BenchEncodeTracesJsonLargeBatch(b: ^testing.Bench) {
 	let spans = BenchMakeQueueSpans(256)
-	b.Iter(() => {
+	b.Iter { =>
 		let json = EncodeTracesJson(spans)
 		b.Keep(json.Len())
-	})
+	}
 }

@@ -40,8 +40,8 @@ fun CollectNumberPointsLocked(st: NumberInstrumentInner, timeUnixNanos: I64) -> 
 fun UpdateNumberSeriesLocked(var st: NumberInstrumentInner, attrs: List[Attribute], val: F64, overwrite: Bool) {
 	let canon = CanonicalizeAttributes(attrs)
 	let key = EncodeCanonicalAttrKey(canon)
-	var idxMap = st.indexByKey
-	var list = st.series
+	let idxMap = st.indexByKey
+	let list = st.series
 	if let .Some(idx) = idxMap.Get(key) {
 		let cur = list[idx]
 		let nextVal = if overwrite { val } else { cur.value + val }
@@ -59,7 +59,14 @@ fun UpdateNumberSeriesLocked(var st: NumberInstrumentInner, attrs: List[Attribut
 	st.series = list
 }
 
-fun NewNumberInstrumentInner(name: String, description: String, unit: String, isMonotonic: Bool, isGauge: Bool, startNs: I64) -> Mutex[NumberInstrumentInner] {
+fun NewNumberInstrumentInner(
+	name: String,
+	description: String,
+	unit: String,
+	isMonotonic: Bool,
+	isGauge: Bool,
+	startNs: I64,
+) -> Mutex[NumberInstrumentInner] {
 	let idx: Map[String, I64] = [:]
 	let ser: List[NumberSeries] = []
 	Mutex[NumberInstrumentInner].New(NumberInstrumentInner{
@@ -78,19 +85,19 @@ fun NewNumberInstrumentInner(name: String, description: String, unit: String, is
 fun GetNumberSeriesValue(mu: Mutex[NumberInstrumentInner], attrs: List[Attribute]) -> F64 {
 	let key = EncodeCanonicalAttrKey(CanonicalizeAttributes(attrs))
 	let out = box MetricF64Slot{ val: 0.0 }
-	mu.With((st) => {
+	mu.With { st =>
 		if let .Some(idx) = st.indexByKey.Get(key) {
 			out.val = st.series[idx].value
 		}
-	})
+	}
 	out.val
 }
 
 fun GetNumberDroppedSeries(mu: Mutex[NumberInstrumentInner]) -> I64 {
 	let out = box MetricI64Slot{ val: 0 }
-	mu.With((st) => {
+	mu.With { st =>
 		out.val = st.droppedSeries
-	})
+	}
 	out.val
 }
 
@@ -104,16 +111,20 @@ fun CollectNumberMetric(mu: Mutex[NumberInstrumentInner], timeUnixNanos: I64) ->
 			data: MetricData.Sum(SumData{ isMonotonic: true; dataPoints: emptyPts })
 		}
 	}
-	mu.With((st) => {
+	mu.With { st =>
 		let pts = CollectNumberPointsLocked(*st, timeUnixNanos)
-		let data = if st.isGauge { MetricData.Gauge(pts) } else { MetricData.Sum(SumData{ isMonotonic: st.isMonotonic; dataPoints: pts }) }
+		let data = if st.isGauge {
+			MetricData.Gauge(pts)
+		} else {
+			MetricData.Sum(SumData{ isMonotonic: st.isMonotonic; dataPoints: pts })
+		}
 		out.val = Metric{
 			name: st.name
 			description: st.description
 			unit: st.unit
 			data: data
 		}
-	})
+	}
 	out.val
 }
 
@@ -132,12 +143,14 @@ def Counter {
 	/// Adds a non-negative `delta` to the series identified by `attrs` (negative or `NaN` values are ignored per OTel spec).
 
 	pub fun Add(self, delta: F64, attrs: List[Attribute]) {
-		if IsMetricNaN(delta) || IsMetricInf(delta) || delta < 0.0 { return }
-		self.mu.With((st) => {
+		if IsMetricNaN(delta) || IsMetricInf(delta) || delta < 0.0 {
+			return
+		}
+		self.mu.With { st =>
 			var cur = *st
 			UpdateNumberSeriesLocked(var cur, attrs, delta, false)
 			*st = cur
-		})
+		}
 	}
 
 	/// Increments the series identified by `attrs` by `1.0`.
@@ -178,12 +191,14 @@ def UpDownCounter {
 	/// Adds `delta` (positive or negative; `NaN` ignored) to the series identified by `attrs`.
 
 	pub fun Add(self, delta: F64, attrs: List[Attribute]) {
-		if IsMetricNaN(delta) || IsMetricInf(delta) { return }
-		self.mu.With((st) => {
+		if IsMetricNaN(delta) || IsMetricInf(delta) {
+			return
+		}
+		self.mu.With { st =>
 			var cur = *st
 			UpdateNumberSeriesLocked(var cur, attrs, delta, false)
 			*st = cur
-		})
+		}
 	}
 
 	/// Returns the current value for `attrs` (`0.0` if never recorded).
@@ -218,12 +233,14 @@ def Gauge {
 	/// Records the latest gauge value for `attrs` (`NaN` is ignored).
 
 	pub fun Set(self, value: F64, attrs: List[Attribute]) {
-		if IsMetricNaN(value) || IsMetricInf(value) { return }
-		self.mu.With((st) => {
+		if IsMetricNaN(value) || IsMetricInf(value) {
+			return
+		}
+		self.mu.With { st =>
 			var cur = *st
 			UpdateNumberSeriesLocked(var cur, attrs, value, true)
 			*st = cur
-		})
+		}
 	}
 
 	/// Returns the latest value for `attrs` (`0.0` if never recorded).
@@ -270,7 +287,9 @@ struct HistogramInner {
 fun FindBucketIndex(bounds: List[F64], value: F64) -> I64 {
 	var i = 0
 	for i < bounds.Len() {
-		if value <= bounds[i] { return i }
+		if value <= bounds[i] {
+			return i
+		}
 		i += 1
 	}
 	bounds.Len()
@@ -303,14 +322,16 @@ def Histogram {
 	/// Records an observation `value` into the series identified by `attrs` (`NaN` is ignored).
 
 	pub fun Record(self, value: F64, attrs: List[Attribute]) {
-		if IsMetricNaN(value) || IsMetricInf(value) { return }
+		if IsMetricNaN(value) || IsMetricInf(value) {
+			return
+		}
 		let canon = CanonicalizeAttributes(attrs)
 		let key = EncodeCanonicalAttrKey(canon)
-		self.mu.With((st) => {
+		self.mu.With { st =>
 			var cur = *st
 			let bucketIdx = FindBucketIndex(cur.bounds, value)
-			var idxMap = cur.indexByKey
-			var list = cur.series
+			let idxMap = cur.indexByKey
+			let list = cur.series
 			if let .Some(idx) = idxMap.Get(key) {
 				var entry = list[idx]
 				entry.count += 1
@@ -350,16 +371,16 @@ def Histogram {
 			cur.indexByKey = idxMap
 			cur.series = list
 			*st = cur
-		})
+		}
 	}
 
 	/// Returns the number of series dropped after reaching `MAX_SERIES_PER_INSTRUMENT`.
 
 	pub fun DroppedSeries(self) -> I64 {
 		let out = box MetricI64Slot{ val: 0 }
-		self.mu.With((st) => {
+		self.mu.With { st =>
 			out.val = st.droppedSeries
-		})
+		}
 		out.val
 	}
 
@@ -373,7 +394,7 @@ def Histogram {
 				data: MetricData.Histogram(emptyPts)
 			}
 		}
-		self.mu.With((st) => {
+		self.mu.With { st =>
 			let pts: List[HistogramDataPoint] = List[HistogramDataPoint].WithCapacity(st.series.Len())
 			var i = 0
 			for i < st.series.Len() {
@@ -398,7 +419,7 @@ def Histogram {
 				unit: st.unit
 				data: MetricData.Histogram(pts)
 			}
-		})
+		}
 		out.val
 	}
 }

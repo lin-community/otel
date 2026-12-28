@@ -11,20 +11,28 @@ pub enum AttrValue {
 }
 
 fun StrListEq(a: List[String], b: List[String]) -> Bool {
-	if a.Len() != b.Len() { return false }
+	if a.Len() != b.Len() {
+		return false
+	}
 	var i = 0
 	for i < a.Len() {
-		if a[i] != b[i] { return false }
+		if a[i] != b[i] {
+			return false
+		}
 		i += 1
 	}
 	true
 }
 
 fun I64ListEq(a: List[I64], b: List[I64]) -> Bool {
-	if a.Len() != b.Len() { return false }
+	if a.Len() != b.Len() {
+		return false
+	}
 	var i = 0
 	for i < a.Len() {
-		if a[i] != b[i] { return false }
+		if a[i] != b[i] {
+			return false
+		}
 		i += 1
 	}
 	true
@@ -124,12 +132,20 @@ fun CompareAscii(a: String, b: String) -> I64 {
 	for i < minLen {
 		let ba = a.ByteAt(i)
 		let bb = b.ByteAt(i)
-		if ba < bb { return -1 }
-		if ba > bb { return 1 }
+		if ba < bb {
+			return -1
+		}
+		if ba > bb {
+			return 1
+		}
 		i += 1
 	}
-	if a.Len() < b.Len() { return -1 }
-	if a.Len() > b.Len() { return 1 }
+	if a.Len() < b.Len() {
+		return -1
+	}
+	if a.Len() > b.Len() {
+		return 1
+	}
 	0
 }
 
@@ -238,7 +254,9 @@ fun AppendAttrValueKey(sb: StringBuilder, v: AttrValue) {
 }
 
 fun EncodeCanonicalAttrKey(canonical: List[Attribute]) -> String {
-	if canonical.Len() == 0 { return "" }
+	if canonical.Len() == 0 {
+		return ""
+	}
 	let sb = StringBuilder.New()
 	var i = 0
 	for i < canonical.Len() {
@@ -326,7 +344,9 @@ def Resource {
 	pub fun Get(self, key: String) -> ?AttrValue {
 		var i = 0
 		for i < self.attributes.Len() {
-			if self.attributes[i].key == key { return .Some(self.attributes[i].value) }
+			if self.attributes[i].key == key {
+				return .Some(self.attributes[i].value)
+			}
 			i += 1
 		}
 		.None

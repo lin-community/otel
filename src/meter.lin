@@ -72,7 +72,7 @@ def Meter {
 
 	pub fun Counter(self, name: String, description: String, unit: String) -> Counter {
 		let out = box CounterSlot{ val: .None }
-		self.mu.With((st) => {
+		self.mu.With { st =>
 			let key = MetricInstrumentKey(name, "counter")
 			if let .Some(idx) = st.indexByName.Get(key) {
 				match st.instruments[idx] {
@@ -83,7 +83,7 @@ def Meter {
 					_ => {}
 				}
 			}
-			var cur = *st
+			let cur = *st
 			match cur.typeByName.Get(name) {
 				.Some(existingType) => {
 					if existingType != "counter" {
@@ -100,7 +100,7 @@ def Meter {
 			cur.indexByName.Set(key, idx)
 			*st = cur
 			out.val = .Some(c)
-		})
+		}
 		match out.val {
 			.Some(c) => c
 			.None => panic "otel: meter counter creation failed"
@@ -111,7 +111,7 @@ def Meter {
 
 	pub fun UpDownCounter(self, name: String, description: String, unit: String) -> UpDownCounter {
 		let out = box UpDownCounterSlot{ val: .None }
-		self.mu.With((st) => {
+		self.mu.With { st =>
 			let key = MetricInstrumentKey(name, "updowncounter")
 			if let .Some(idx) = st.indexByName.Get(key) {
 				match st.instruments[idx] {
@@ -122,7 +122,7 @@ def Meter {
 					_ => {}
 				}
 			}
-			var cur = *st
+			let cur = *st
 			match cur.typeByName.Get(name) {
 				.Some(existingType) => {
 					if existingType != "updowncounter" {
@@ -139,7 +139,7 @@ def Meter {
 			cur.indexByName.Set(key, idx)
 			*st = cur
 			out.val = .Some(c)
-		})
+		}
 		match out.val {
 			.Some(c) => c
 			.None => panic "otel: meter up-down counter creation failed"
@@ -150,7 +150,7 @@ def Meter {
 
 	pub fun Gauge(self, name: String, description: String, unit: String) -> Gauge {
 		let out = box GaugeSlot{ val: .None }
-		self.mu.With((st) => {
+		self.mu.With { st =>
 			let key = MetricInstrumentKey(name, "gauge")
 			if let .Some(idx) = st.indexByName.Get(key) {
 				match st.instruments[idx] {
@@ -161,7 +161,7 @@ def Meter {
 					_ => {}
 				}
 			}
-			var cur = *st
+			let cur = *st
 			match cur.typeByName.Get(name) {
 				.Some(existingType) => {
 					if existingType != "gauge" {
@@ -178,7 +178,7 @@ def Meter {
 			cur.indexByName.Set(key, idx)
 			*st = cur
 			out.val = .Some(g)
-		})
+		}
 		match out.val {
 			.Some(g) => g
 			.None => panic "otel: meter gauge creation failed"
@@ -195,7 +195,7 @@ def Meter {
 
 	pub fun HistogramWithBounds(self, name: String, description: String, unit: String, bounds: List[F64]) -> Histogram {
 		let out = box HistogramSlot{ val: .None }
-		self.mu.With((st) => {
+		self.mu.With { st =>
 			let key = MetricInstrumentKey(name, "histogram")
 			if let .Some(idx) = st.indexByName.Get(key) {
 				match st.instruments[idx] {
@@ -206,7 +206,7 @@ def Meter {
 					_ => {}
 				}
 			}
-			var cur = *st
+			let cur = *st
 			match cur.typeByName.Get(name) {
 				.Some(existingType) => {
 					if existingType != "histogram" {
@@ -223,7 +223,7 @@ def Meter {
 			cur.indexByName.Set(key, idx)
 			*st = cur
 			out.val = .Some(h)
-		})
+		}
 		match out.val {
 			.Some(h) => h
 			.None => panic "otel: meter histogram creation failed"
@@ -235,13 +235,13 @@ def Meter {
 	pub fun Conflicts(self) -> List[String] {
 		let empty: List[String] = []
 		let out = box StringListSlot{ val: empty }
-		self.mu.With((st) => {
+		self.mu.With { st =>
 			let copy: List[String] = List[String].WithCapacity(st.conflicts.Len())
 			if st.conflicts.Len() > 0 {
 				copy.AppendSlice(st.conflicts[0..st.conflicts.Len()])
 			}
 			out.val = copy
-		})
+		}
 		out.val
 	}
 
@@ -249,9 +249,9 @@ def Meter {
 
 	pub fun ConflictCount(self) -> I64 {
 		let out = box MetricI64Slot{ val: 0 }
-		self.mu.With((st) => {
+		self.mu.With { st =>
 			out.val = st.conflicts.Len()
-		})
+		}
 		out.val
 	}
 
@@ -260,7 +260,7 @@ def Meter {
 		let out = box ScopeMetricsSlot{
 			val: ScopeMetrics{ scope: InstrumentationScope.New("", ""); metrics: emptyMetrics }
 		}
-		self.mu.With((st) => {
+		self.mu.With { st =>
 			let collected: List[Metric] = List[Metric].WithCapacity(st.instruments.Len())
 			var i = 0
 			for i < st.instruments.Len() {
@@ -281,7 +281,7 @@ def Meter {
 				i += 1
 			}
 			out.val = ScopeMetrics{ scope: st.scope; metrics: collected }
-		})
+		}
 		out.val
 	}
 }
@@ -331,9 +331,9 @@ def MeterProvider {
 
 	pub fun Resource(self) -> Resource {
 		let out = box ResourceSlot{ val: Resource.Empty() }
-		self.mu.With((st) => {
+		self.mu.With { st =>
 			out.val = st.resource
-		})
+		}
 		out.val
 	}
 
@@ -349,19 +349,19 @@ def MeterProvider {
 		let scope = InstrumentationScope.New(name, version)
 		let key = scope.CanonicalKey()
 		let out = box MeterSlot{ val: .None }
-		self.mu.With((st) => {
+		self.mu.With { st =>
 			if let .Some(idx) = st.indexByKey.Get(key) {
 				out.val = .Some(st.meters[idx])
 				return
 			}
-			var cur = *st
+			let cur = *st
 			let m = Meter.New(scope, cur.startTimeUnixNanos)
 			let idx = cur.meters.Len()
 			cur.meters.Push(m)
 			cur.indexByKey.Set(key, idx)
 			*st = cur
 			out.val = .Some(m)
-		})
+		}
 		match out.val {
 			.Some(m) => m
 			.None => panic "otel: meter creation failed"
@@ -381,7 +381,7 @@ def MeterProvider {
 		let out = box ResourceMetricsSlot{
 			val: ResourceMetrics{ resource: Resource.Empty(); scopeMetrics: emptyScopes }
 		}
-		self.mu.With((st) => {
+		self.mu.With { st =>
 			let scopes: List[ScopeMetrics] = List[ScopeMetrics].WithCapacity(st.meters.Len())
 			var i = 0
 			for i < st.meters.Len() {
@@ -392,7 +392,7 @@ def MeterProvider {
 				i += 1
 			}
 			out.val = ResourceMetrics{ resource: st.resource; scopeMetrics: scopes }
-		})
+		}
 		out.val
 	}
 }

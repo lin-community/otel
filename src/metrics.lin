@@ -4,7 +4,10 @@
 /// Returns the standard OpenTelemetry explicit histogram bucket boundaries
 /// (`[0, 5, 10, 25, 50, 75, 100, 250, 500, 750, 1000, 2500, 5000, 7500, 10000]`).
 pub fun DefaultHistogramBounds() -> List[F64] {
-	[0.0, 5.0, 10.0, 25.0, 50.0, 75.0, 100.0, 250.0, 500.0, 750.0, 1000.0, 2500.0, 5000.0, 7500.0, 10000.0]
+	[
+		0.0, 5.0, 10.0, 25.0, 50.0, 75.0, 100.0, 250.0, 500.0, 750.0, 1000.0, 2500.0, 5000.0,
+		7500.0, 10000.0,
+	]
 }
 
 /// Default maximum number of distinct attribute series tracked per instrument

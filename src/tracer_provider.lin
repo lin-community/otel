@@ -42,22 +42,22 @@ def TracerProvider {
 	/// `TracerProvider` is a shared handle; this mutates the provider in place and returns `self`.
 
 	pub fun WithSampler(self, sampler: Sampler) -> TracerProvider {
-		self.mu.With((st) => {
+		self.mu.With { st =>
 			var cur = *st
 			cur.sampler = sampler
 			*st = cur
-		})
+		}
 		self
 	}
 
 	/// Attaches a `MemorySpanExporter` that receives every sampled span immediately on `Span.End()`.
 
 	pub fun WithMemoryExporter(self, exporter: MemorySpanExporter) -> TracerProvider {
-		self.mu.With((st) => {
+		self.mu.With { st =>
 			var cur = *st
 			cur.memoryExporter = .Some(exporter)
 			*st = cur
-		})
+		}
 		self
 	}
 
@@ -66,11 +66,11 @@ def TracerProvider {
 
 	pub fun WithMaxBatchSize(self, maxBatchSize: I64) -> TracerProvider {
 		let effective = if maxBatchSize < 1 { 1 } else { maxBatchSize }
-		self.mu.With((st) => {
+		self.mu.With { st =>
 			var cur = *st
 			cur.maxBatchSize = effective
 			*st = cur
-		})
+		}
 		self
 	}
 
@@ -79,11 +79,11 @@ def TracerProvider {
 
 	pub fun WithMaxQueueSize(self, maxQueueSize: I64) -> TracerProvider {
 		let effective = if maxQueueSize < 1 { 1 } else { maxQueueSize }
-		self.mu.With((st) => {
+		self.mu.With { st =>
 			var cur = *st
 			cur.maxQueueSize = effective
 			*st = cur
-		})
+		}
 		self
 	}
 
@@ -91,9 +91,9 @@ def TracerProvider {
 
 	pub fun Resource(self) -> Resource {
 		let out = box ResourceSlot{ val: Resource.Empty() }
-		self.mu.With((st) => {
+		self.mu.With { st =>
 			out.val = st.resource
-		})
+		}
 		out.val
 	}
 
@@ -101,9 +101,9 @@ def TracerProvider {
 
 	pub fun Sampler(self) -> Sampler {
 		let out = box SamplerSlot{ val: Sampler.AlwaysOn }
-		self.mu.With((st) => {
+		self.mu.With { st =>
 			out.val = st.sampler
-		})
+		}
 		out.val
 	}
 
@@ -111,9 +111,9 @@ def TracerProvider {
 
 	pub fun MaxBatchSize(self) -> I64 {
 		let out = box TraceI64Slot{ val: DEFAULT_MAX_BATCH_SIZE }
-		self.mu.With((st) => {
+		self.mu.With { st =>
 			out.val = st.maxBatchSize
-		})
+		}
 		out.val
 	}
 
@@ -121,9 +121,9 @@ def TracerProvider {
 
 	pub fun IsShutdown(self) -> Bool {
 		let out = box TraceBoolSlot{ val: false }
-		self.mu.With((st) => {
+		self.mu.With { st =>
 			out.val = st.shutdown
-		})
+		}
 		out.val
 	}
 
@@ -131,10 +131,10 @@ def TracerProvider {
 
 	pub fun PendingCount(self) -> I64 {
 		let out = box TraceI64Slot{ val: 0 }
-		self.mu.With((st) => {
+		self.mu.With { st =>
 			let n = st.pending.Len() - st.pendingHead
 			out.val = if n > 0 { n } else { 0 }
-		})
+		}
 		out.val
 	}
 
@@ -142,9 +142,9 @@ def TracerProvider {
 
 	pub fun DroppedCount(self) -> I64 {
 		let out = box TraceI64Slot{ val: 0 }
-		self.mu.With((st) => {
+		self.mu.With { st =>
 			out.val = st.droppedCount
-		})
+		}
 		out.val
 	}
 
@@ -165,7 +165,7 @@ def TracerProvider {
 	fun OnSpanEnd(self, data: SpanData) {
 		var sink: ?MemorySpanExporter = .None
 		let memOut = box MemoryExporterOptSlot{ val: .None }
-		self.mu.With((st) => {
+		self.mu.With { st =>
 			if st.shutdown {
 				var cur = *st
 				cur.droppedCount += 1
@@ -187,7 +187,7 @@ def TracerProvider {
 					*st = cur
 				}
 			}
-		})
+		}
 		sink = memOut.val
 		if let .Some(exp) = sink {
 			exp.Export([data])
@@ -198,12 +198,16 @@ def TracerProvider {
 
 	pub fun DrainBatch(self, maxCount: I64) -> List[SpanData] {
 		let empty: List[SpanData] = []
-		if maxCount <= 0 { return empty }
+		if maxCount <= 0 {
+			return empty
+		}
 		let out = box SpanDataListSlot{ val: empty }
-		self.mu.With((st) => {
+		self.mu.With { st =>
 			var cur = *st
 			let total = cur.pending.Len() - cur.pendingHead
-			if total <= 0 { return }
+			if total <= 0 {
+				return
+			}
 			let take = if maxCount < total { maxCount } else { total }
 			let start = cur.pendingHead
 			let end = start + take
@@ -222,7 +226,7 @@ def TracerProvider {
 			}
 			*st = cur
 			out.val = batch
-		})
+		}
 		out.val
 	}
 
@@ -231,7 +235,7 @@ def TracerProvider {
 	pub fun DrainAll(self) -> List[SpanData] {
 		let empty: List[SpanData] = []
 		let out = box SpanDataListSlot{ val: empty }
-		self.mu.With((st) => {
+		self.mu.With { st =>
 			var cur = *st
 			let total = cur.pending.Len() - cur.pendingHead
 			if total <= 0 {
@@ -250,15 +254,17 @@ def TracerProvider {
 			cur.pending = []
 			cur.pendingHead = 0
 			*st = cur
-		})
+		}
 		out.val
 	}
 
 	/// Puts a failed export batch back at the front of the pending queue (dropping overflow).
 
 	pub fun RequeueBatch(self, batch: List[SpanData]) {
-		if batch.Len() == 0 { return }
-		self.mu.With((st) => {
+		if batch.Len() == 0 {
+			return
+		}
+		self.mu.With { st =>
 			var cur = *st
 			if cur.shutdown {
 				cur.droppedCount += batch.Len()
@@ -270,12 +276,20 @@ def TracerProvider {
 				pendingLen = 0
 			}
 			let total = batch.Len() + pendingLen
-			let keep = if total > cur.maxQueueSize { cur.maxQueueSize } else { total }
+			let keep = if total > cur.maxQueueSize {
+				cur.maxQueueSize
+			} else {
+				total
+			}
 			if total > cur.maxQueueSize {
 				cur.droppedCount += total - cur.maxQueueSize
 			}
 			let merged: List[SpanData] = List[SpanData].WithCapacity(keep)
-			let batchKeep = if batch.Len() < keep { batch.Len() } else { keep }
+			let batchKeep = if batch.Len() < keep {
+				batch.Len()
+			} else {
+				keep
+			}
 			if batchKeep > 0 {
 				merged.AppendSlice(batch[0..batchKeep])
 			}
@@ -287,7 +301,7 @@ def TracerProvider {
 			cur.pending = merged
 			cur.pendingHead = 0
 			*st = cur
-		})
+		}
 	}
 
 	/// Flushes all pending spans in batches of `maxBatchSize` using `exportFn`.
@@ -295,12 +309,16 @@ def TracerProvider {
 	/// After `Shutdown()` this is a no-op returning `0`.
 
 	pub fun FlushWith(self, exportFn: (List[SpanData]) -> Unit ! String) -> I64 ! OtelError {
-		if self.IsShutdown() { return .Ok(0) }
+		if self.IsShutdown() {
+			return .Ok(0)
+		}
 		let batchSize = self.MaxBatchSize()
 		var exported: I64 = 0
 		for {
 			let batch = self.DrainBatch(batchSize)
-			if batch.Len() == 0 { break }
+			if batch.Len() == 0 {
+				break
+			}
 			match exportFn(batch) {
 				.Ok(_) => {
 					exported += batch.Len()
@@ -318,7 +336,7 @@ def TracerProvider {
 	/// ended spans or flushes are not exported.
 
 	pub fun Shutdown(self) {
-		self.mu.With((st) => {
+		self.mu.With { st =>
 			var cur = *st
 			cur.shutdown = true
 			let queued = cur.pending.Len() - cur.pendingHead
@@ -326,7 +344,7 @@ def TracerProvider {
 			cur.pending = []
 			cur.pendingHead = 0
 			*st = cur
-		})
+		}
 	}
 }
 

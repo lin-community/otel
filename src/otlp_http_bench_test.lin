@@ -9,7 +9,12 @@ fun BenchEncodeMetricsJson(b: ^testing.Bench) {
 	let mp = MeterProvider.NewWithStartTime(Resource.New("bench-metrics-svc"), 1710000000000000000)
 	let meter = mp.MeterWithVersion("bench.metrics", "0.1.0")
 	let counter = meter.Counter("http.server.requests", "Total requests", "1")
-	let histogram = meter.HistogramWithBounds("http.server.duration", "Request duration", "ms", [10.0, 50.0, 100.0, 500.0])
+	let histogram = meter.HistogramWithBounds(
+		"http.server.duration",
+		"Request duration",
+		"ms",
+		[10.0, 50.0, 100.0, 500.0],
+	)
 	let attrs = [Attribute.Str("route", "/v1/checkout"), Attribute.Int("status", 200)]
 	var i: I64 = 0
 	for i < 8 {
@@ -18,21 +23,21 @@ fun BenchEncodeMetricsJson(b: ^testing.Bench) {
 		i += 1
 	}
 	let rm = mp.CollectMetricsAt(1710000005000000000)
-	b.Iter(() => {
+	b.Iter { =>
 		let json = EncodeMetricsJson(rm)
 		b.Keep(json.Len())
-	})
+	}
 }
 
 @Bench
 fun BenchParseOtlpPartialSuccess(b: ^testing.Bench) {
-	let body = "{\"partialSuccess\":{\"rejectedSpans\":\"2\",\"errorMessage\":\"two spans dropped\"}}"
-	b.Iter(() => {
+	let body = #"{"partialSuccess":{"rejectedSpans":"2","errorMessage":"two spans dropped"}}"#
+	b.Iter { =>
 		match ParseOtlpPartialSuccess(body, "rejectedSpans") {
 			.Ok(ps) => b.Keep(ps.rejectedCount)
 			.Err(_) => b.Keep(0)
 		}
-	})
+	}
 }
 
 @Bench
@@ -49,13 +54,13 @@ fun BenchFormatOtlpHttp11Head(b: ^testing.Bench) {
 	let req = OtlpHttpRequest{
 		url: "http://127.0.0.1:4318/v1/traces"
 		headers: hdrs
-		body: "{\"resourceSpans\":[]}"
+		body: #"{"resourceSpans":[]}"#
 		timeoutMs: 5000
 	}
-	b.Iter(() => {
+	b.Iter { =>
 		let head = FormatOtlpHttp11Head(req, u)
 		b.Keep(head.Len())
-	})
+	}
 }
 
 @Bench
@@ -68,17 +73,17 @@ fun BenchBuildOtlpHttpRequestBytes(b: ^testing.Bench) {
 	}
 	let hdrs: Map[String, String] = [:]
 	hdrs.Set("Authorization", "Bearer bench-token")
-	let body = "{\"resourceSpans\":[{\"scopeSpans\":[]}]}"
+	let body = #"{"resourceSpans":[{"scopeSpans":[]}]}"#
 	let req = OtlpHttpRequest{
 		url: "https://collector.example/v1/traces"
 		headers: hdrs
 		body: body
 		timeoutMs: 5000
 	}
-	b.Iter(() => {
+	b.Iter { =>
 		let bytes = OtlpBuildRequestBytes(req, u)
 		b.Keep(bytes.Len())
-	})
+	}
 }
 
 fun BenchLoopbackSpans(count: I64) -> List[SpanData] {
@@ -116,7 +121,7 @@ fun BenchLoopbackSpans(count: I64) -> List[SpanData] {
 
 @Bench
 fun BenchLoopbackHttpOtlpExport(b: ^testing.Bench) {
-	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
+	let listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
 		.Ok(l) => l
 		.Err(_) => return
 	}
@@ -129,7 +134,10 @@ fun BenchLoopbackHttpOtlpExport(b: ^testing.Bench) {
 				.Err(_) => break
 			}
 			_ = RawReadRequestWithBody(conn)
-			_ = OtlpSendAll(conn, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+			_ = OtlpSendAll(
+				conn,
+				"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+			)
 			conn.Close()
 			handled += 1
 		}
@@ -137,12 +145,12 @@ fun BenchLoopbackHttpOtlpExport(b: ^testing.Bench) {
 	}
 	let spans = BenchLoopbackSpans(16)
 	let exporter = OtlpHttpExporter.New(OtlpExporterConfig.New("http://127.0.0.1:" + port.ToString()).WithTimeoutMs(5000))
-	b.Iter(() => {
+	b.Iter { =>
 		match exporter.ExportSpans(spans) {
 			.Ok(r) => b.Keep(r.status)
 			.Err(_) => b.Keep(0)
 		}
-	})
+	}
 	var l = listener
 	l.Close()
 	let handled = srvTask.Join()

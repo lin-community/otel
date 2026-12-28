@@ -5,7 +5,6 @@
 @file:When(BuildTarget.HAS_NET)
 
 import std.encoding
-import std.http
 import std.net
 import std.os
 import std.strings
@@ -137,7 +136,11 @@ def OtlpExporterConfig {
 	/// and `OTEL_EXPORTER_OTLP_TIMEOUT` (milliseconds).
 	pub fun FromEnv() -> OtlpExporterConfig {
 		let ep = match os.LookupEnv("OTEL_EXPORTER_OTLP_ENDPOINT") {
-			.Some(v) => if v.Trim() != "" { v.Trim() } else { "http://127.0.0.1:4318" }
+			.Some(v) => if v.Trim() != "" {
+				v.Trim()
+			} else {
+				"http://127.0.0.1:4318"
+			}
 			.None => "http://127.0.0.1:4318"
 		}
 		var cfg = OtlpExporterConfig.New(ep)
@@ -327,7 +330,11 @@ def OtlpHttpExporter {
 		let resp = try ExecuteOtlpHttpWithRedirects(req, self.config.rootCaPem)
 		if resp.status < 200 || resp.status >= 300 {
 			let detail = resp.body.Trim()
-			let msg = if detail != "" { detail } else { resp.statusText }
+			let msg = if detail != "" {
+				detail
+			} else {
+				resp.statusText
+			}
 			return .Err(OtlpError.HttpStatus(resp.status, msg))
 		}
 		let ps = match ParseOtlpPartialSuccess(resp.body, partialField) {
@@ -379,12 +386,16 @@ def OtlpHttpExporter {
 	/// On export error the failed batch is requeued into the provider before returning.
 
 	pub fun FlushTraces(self, provider: TracerProvider) -> I64 ! OtlpError {
-		if provider.IsShutdown() { return .Ok(0) }
+		if provider.IsShutdown() {
+			return .Ok(0)
+		}
 		let batchSize = provider.MaxBatchSize()
 		var total: I64 = 0
 		for {
 			let batch = provider.DrainBatch(batchSize)
-			if batch.Len() == 0 { break }
+			if batch.Len() == 0 {
+				break
+			}
 			match self.ExportSpans(batch) {
 				.Ok(_) => {
 					total += batch.Len()
