@@ -6,7 +6,7 @@ Pure-Lin OpenTelemetry SDK (W3C Trace Context, Tracing, Metrics) and OTLP/HTTP J
 
 ## Features
 
-- **100% Pure Lin (`[pure]`)**: No `std.ffi`, `@Extern`, or `@Link` anywhere in the package (only the pure-Lin `lin-community/tls >=0.5.0` dependency for HTTPS). Core W3C Trace Context, Tracing SDK, Metrics SDK, structured `OtelError`/`OtelErrorKind`, and OTLP/HTTP JSON v1.3 encoders are target-independent. In `0.2.1`, deprecated `std` APIs were migrated and trace export uses stack-buffer hex formatting, bulk JSON string runs, and resource/scope group reuse.
+- **100% Pure Lin (`[pure]`, `0 unsafe`)**: No `std.ffi`, `@Extern`, `@Link`, or `unsafe` anywhere in the package (only the pure-Lin `lin-community/tls >=0.5.0` dependency for HTTPS). Core W3C Trace Context, Tracing SDK, Metrics SDK, structured `OtelError`/`OtelErrorKind`, and OTLP/HTTP JSON v1.3 encoders are target-independent. In `0.2.3`, hot paths gained an adaptive spin+yield lock (`0` closure/slot allocations), O(1) circular ring-buffer span queue (`DrainBatchInto`), zero-alloc W3C `traceparent` parsing/formatting (`AppendTraceparent` / `FormatTraceparentInto`), single-group OTLP JSON streaming (`EncodeTracesJsonToBuilder` / `EncodeMetricsJsonToBuilder`), a zero-DOM `partialSuccess` fast path, and single-pass HTTP/1.1 request formatting.
 - **Structured Errors (`OtelError` / `OtelErrorKind`)**: Core fallible APIs (`TraceId.From*`, `SpanId.From*`, `TraceState.Parse`/`Set`, `ParseTraceparent`, `OtlpValidateHeader`, `TracerProvider.FlushWith`) return structured `OtelError` (`InvalidInput`, `InvalidConfig`, `Parse`, `LimitExceeded`, `Internal`) implementing `Eq` and `ToString`.
 - **W3C Trace Context Level 1 (`traceparent` & `tracestate`)**:
   - `TraceId` (16-byte / 32-char lowercase hex, rejects all-zero, CSPRNG via `std.rand`)
@@ -37,10 +37,10 @@ Pure-Lin OpenTelemetry SDK (W3C Trace Context, Tracing, Metrics) and OTLP/HTTP J
 
 ```toml
 [dependencies]
-"lin-community/otel" = "0.2.1"
+"lin-community/otel" = "0.2.3"
 ```
 
-Requires Lin `>=0.22.0`. Dependency: `lin-community/tls >=0.5.0`.
+Requires Lin `>=0.22.0-rc.1`. Dependency: `lin-community/tls >=0.5.0`.
 
 ```bash
 lin fetch
@@ -141,6 +141,26 @@ To run the encoder, tracing/metrics exporter, and loopback HTTP transport benchm
 ```bash
 lin bench . --samples 5 --time 200ms
 ```
+
+### Benchmarks (`Lin 0.22.0-rc.1`, Apple M6 `aarch64-macos`, `samples=5, time=200ms`)
+
+| Benchmark | `0.2.2` Baseline | `0.2.3` | Speedup | Alloc / Op (`0.2.2` → `0.2.3`) |
+| --- | ---: | ---: | ---: | --- |
+| `BenchBatchQueueDrainLargeInto` (new reusable `DrainBatchInto`) | `481.0 us` | **`8.8 us`** | **54.66x** | `1.1 MB / 182` → **`0 B / 0`** |
+| `BenchParseOtlpPartialSuccess` | `2.3 us` | **`248.6 ns`** | **9.25x** | `1.5 KB / 8` → **`0 B / 0`** |
+| `BenchTraceparentParseAndFormatInto` (new `FormatTraceparentInto`) | `590.8 ns` | **`197.3 ns`** | **2.99x** | `112 B / 2` → **`0 B / 0`** |
+| `BenchTraceparentParseAndFormat` | `590.8 ns` | **`252.2 ns`** | **2.34x** | `112 B / 2` → **`65 B / 1`** |
+| `BenchBuildOtlpHttpRequestBytesInto` (reusable `List[U8]`) | `886.3 ns` | **`478.7 ns`** | **1.85x** | `496 B / 3` → **`0 B / 0`** |
+| `BenchEncodeTracesJsonSmallBatchToBuilder` (`32` spans, reusable `StringBuilder`) | `38.5 us` | **`23.7 us`** | **1.62x** | `32.2 KB / 29` → **`0 B / 0`** |
+| `BenchEncodeTracesJsonLargeBatchToBuilder` (`256` spans, reusable `StringBuilder`) | `136.6 us` | **`87.0 us`** | **1.57x** | `114.2 KB / 29` → **`0 B / 0`** |
+| `BenchEncodeTracesJsonSmallBatch` (`32` spans) | `38.5 us` | **`25.2 us`** | **1.53x** | `32.2 KB / 29` → **`15.3 KB / 2`** |
+| `BenchEncodeTracesJsonLargeBatch` (`256` spans) | `136.6 us` | **`91.0 us`** | **1.50x** | `114.2 KB / 29` → **`66.3 KB / 2`** |
+| `BenchEncodeMetricsJsonToBuilder` (reusable `StringBuilder`) | `3.6 us` | **`2.4 us`** | **1.50x** | `2.1 KB / 9` → **`0 B / 0`** |
+| `BenchFormatOtlpHttp11Head` | `745.6 ns` | **`523.7 ns`** | **1.42x** | `305 B / 4` → **`256 B / 1`** |
+| `BenchBatchQueueDrainLarge` (`2048` spans / `64`-span batches) | `481.0 us` | **`352.6 us`** | **1.36x** | `1.1 MB / 182` → **`771.2 KB / 101`** |
+| `BenchEncodeMetricsJson` | `3.6 us` | **`2.7 us`** | **1.33x** | `2.1 KB / 9` → **`1.0 KB / 2`** |
+| `BenchBuildOtlpHttpRequestBytes` | `886.3 ns` | **`731.7 ns`** | **1.21x** | `496 B / 3` → **`368 B / 2`** |
+| `BenchLoopbackHttpOtlpExport` (`16` spans over TCP loopback) | `96.9 us` | **`86.6 us`** | **1.12x** | `47.6 KB / 72` → **`41.5 KB / 40`** |
 
 To also execute the live OpenTelemetry Collector integration test against a local OTLP/HTTP Collector (e.g. `otel/opentelemetry-collector` listening on `:14318`):
 

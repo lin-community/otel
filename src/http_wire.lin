@@ -72,8 +72,8 @@ struct OtlpReadBuf {
 
 def OtlpReadBuf {
 	fun New() -> OtlpReadBuf {
-		let empty: List[U8] = []
-		OtlpReadBuf{ data: empty; pos: 0 }
+		let buf: List[U8] = List[U8].WithCapacity(512)
+		OtlpReadBuf{ data: buf; pos: 0 }
 	}
 
 	/// Bytes currently available after the read cursor.
@@ -162,17 +162,23 @@ fun OtlpIsChunked(hdrs: Map[String, String]) -> Bool {
 	}
 }
 
-/// Returns `true` if `s` contains CR or LF bytes (header injection guard).
-pub fun OtlpHasCrlf(s: String) -> Bool {
-	var i = 0
-	for i < s.Len() {
-		let b = s.ByteAt(i)
+@NoGC
+fun HasCrlfBytes(bytes: Slice[U8]) -> Bool {
+	let n = bytes.Len()
+	var i: I64 = 0
+	for i < n {
+		let b = bytes[i]
 		if b == b'\r' || b == b'\n' {
 			return true
 		}
 		i += 1
 	}
 	false
+}
+
+/// Returns `true` if `s` contains CR or LF bytes (header injection guard).
+pub fun OtlpHasCrlf(s: String) -> Bool {
+	HasCrlfBytes(s.Bytes())
 }
 
 /// Validates an HTTP header name/value pair, rejecting CR/LF injection and empty names.
@@ -427,32 +433,75 @@ fun OtlpDecodeChunkedPlain(conn: net.TcpStream, var rb: OtlpReadBuf) -> String !
 	.Ok(out.Build())
 }
 
+fun AppendI64AsciiToBytes(out: List[U8], v: I64) {
+	let buf = Array[U8, 24].Zero()
+	let start = FormatQuotedI64ToSlice(buf.AsSlice(), v)
+	// Strip the leading and trailing `"` written by `FormatQuotedI64ToSlice`.
+	out.AppendSlice(buf.AsSlice()[start + 1..23])
+}
+
+@NoGC
+fun HasByteInSlice(bytes: Slice[U8], target: U8) -> Bool {
+	let n = bytes.Len()
+	var i: I64 = 0
+	for i < n {
+		if bytes[i] == target {
+			return true
+		}
+		i += 1
+	}
+	false
+}
+
+@NoGC
+fun IsValidCustomHostHeader(bytes: Slice[U8]) -> Bool {
+	let n = bytes.Len()
+	if n == 0 {
+		return false
+	}
+	var start: I64 = 0
+	var end: I64 = n
+	for start < end && (bytes[start] == b' ' || bytes[start] == b'\t') {
+		start += 1
+	}
+	for end > start && (bytes[end - 1] == b' ' || bytes[end - 1] == b'\t') {
+		end -= 1
+	}
+	var i: I64 = 0
+	for i < n {
+		let b = bytes[i]
+		if b == b'\r' || b == b'\n' {
+			return false
+		}
+		if i >= start && i < end && b == b' ' {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
 /// Formats the request head without copying the OTLP body payload.
 fun FormatOtlpHttp11Head(req: OtlpHttpRequest, u: http.ParsedUrl) -> String {
 	let sb = StringBuilder.WithCapacity(256)
 	sb.Append("POST ")
 	sb.Append(u.path)
-	sb.Append(" HTTP/1.1\r\nHost: ")
-	let defaultPort = if u.scheme == "https" { 443 } else { 80 }
-	let bracketedHost = OtlpHostBrackets(u.host)
-	var hostHeader = if u.port as I64 == defaultPort {
-		bracketedHost
-	} else {
-		bracketedHost + ":" + (u.port as I64).ToString()
-	}
-	if let .Some(customHost) = OtlpGetHeaderCI(req.headers, "Host") {
-		if customHost.Len() > 0 && !OtlpHasCrlf(customHost) && !customHost.Trim().Contains(" ") {
-			hostHeader = customHost
-		}
-	}
-	sb.Append(hostHeader)
-	sb.Append("\r\n")
+	sb.Append(" HTTP/1.1\r\n")
+	var customHost = ""
 	for k, v in req.headers {
-		if AsciiEqIgnoreCase(k, "Host") || AsciiEqIgnoreCase(k, "Content-Length") ||
-				AsciiEqIgnoreCase(k, "Connection") {
+		let kb = k.Bytes()
+		let kLen = kb.Len()
+		if kLen == 4 && AsciiEqIgnoreCaseBytes(kb, b"Host") {
+			if IsValidCustomHostHeader(v.Bytes()) {
+				customHost = v
+			}
 			continue
 		}
-		if OtlpHasCrlf(k) || OtlpHasCrlf(v) {
+		if (kLen == 14 && AsciiEqIgnoreCaseBytes(kb, b"Content-Length")) ||
+				(kLen == 10 && AsciiEqIgnoreCaseBytes(kb, b"Connection")) {
+			continue
+		}
+		if HasCrlfBytes(kb) || HasCrlfBytes(v.Bytes()) {
 			continue
 		}
 		sb.Append(k)
@@ -460,21 +509,92 @@ fun FormatOtlpHttp11Head(req: OtlpHttpRequest, u: http.ParsedUrl) -> String {
 		sb.Append(v)
 		sb.Append("\r\n")
 	}
-	sb.Append("Content-Length: ")
+	sb.Append("Host: ")
+	if customHost.Len() > 0 {
+		sb.Append(customHost)
+	} else {
+		let hostBytes = u.host.Bytes()
+		let needBrackets = HasByteInSlice(hostBytes, b':') && (hostBytes.Len() == 0 || hostBytes[0] != b'[')
+		if needBrackets {
+			sb.AppendByte(b'[')
+			sb.AppendSlice(hostBytes)
+			sb.AppendByte(b']')
+		} else {
+			sb.AppendSlice(hostBytes)
+		}
+		let defaultPort = if u.scheme == "https" { 443 } else { 80 }
+		if u.port as I64 != defaultPort {
+			sb.AppendByte(b':')
+			sb.AppendI64(u.port as I64)
+		}
+	}
+	sb.Append("\r\nContent-Length: ")
 	sb.AppendI64(req.body.Len())
 	sb.Append("\r\nConnection: close\r\n\r\n")
 	sb.Build()
 }
 
-/// Builds the full HTTP/1.1 POST request body bytes (single copy into a reused `List[U8]`).
-fun OtlpBuildRequestBytes(req: OtlpHttpRequest, u: http.ParsedUrl) -> List[U8] {
-	let head = FormatOtlpHttp11Head(req, u)
-	let headBytes = head.Bytes()
-	let out: List[U8] = List[U8].WithCapacity(headBytes.Len() + req.body.Len())
-	out.AppendSlice(headBytes)
+/// Formats the full HTTP/1.1 POST request directly into `out` (clearing `out` first) with no intermediate head string.
+fun OtlpBuildRequestBytesInto(req: OtlpHttpRequest, u: http.ParsedUrl, out: List[U8]) {
+	out.Clear()
+	out.Reserve(256 + req.body.Len())
+	out.AppendSlice(b"POST ")
+	out.AppendSlice(u.path.Bytes())
+	out.AppendSlice(b" HTTP/1.1\r\n")
+	var customHost = ""
+	for k, v in req.headers {
+		let kb = k.Bytes()
+		let kLen = kb.Len()
+		if kLen == 4 && AsciiEqIgnoreCaseBytes(kb, b"Host") {
+			if IsValidCustomHostHeader(v.Bytes()) {
+				customHost = v
+			}
+			continue
+		}
+		if (kLen == 14 && AsciiEqIgnoreCaseBytes(kb, b"Content-Length")) ||
+				(kLen == 10 && AsciiEqIgnoreCaseBytes(kb, b"Connection")) {
+			continue
+		}
+		let vb = v.Bytes()
+		if HasCrlfBytes(kb) || HasCrlfBytes(vb) {
+			continue
+		}
+		out.AppendSlice(kb)
+		out.AppendSlice(b": ")
+		out.AppendSlice(vb)
+		out.AppendSlice(b"\r\n")
+	}
+	out.AppendSlice(b"Host: ")
+	if customHost.Len() > 0 {
+		out.AppendSlice(customHost.Bytes())
+	} else {
+		let hostBytes = u.host.Bytes()
+		let needBrackets = HasByteInSlice(hostBytes, b':') && (hostBytes.Len() == 0 || hostBytes[0] != b'[')
+		if needBrackets {
+			out.Push(b'[')
+			out.AppendSlice(hostBytes)
+			out.Push(b']')
+		} else {
+			out.AppendSlice(hostBytes)
+		}
+		let defaultPort = if u.scheme == "https" { 443 } else { 80 }
+		if u.port as I64 != defaultPort {
+			out.Push(b':')
+			AppendI64AsciiToBytes(out, u.port as I64)
+		}
+	}
+	out.AppendSlice(b"\r\nContent-Length: ")
+	AppendI64AsciiToBytes(out, req.body.Len())
+	out.AppendSlice(b"\r\nConnection: close\r\n\r\n")
 	if req.body.Len() > 0 {
 		out.AppendSlice(req.body.Bytes())
 	}
+}
+
+/// Builds the full HTTP/1.1 POST request bytes directly into a single `List[U8]`.
+fun OtlpBuildRequestBytes(req: OtlpHttpRequest, u: http.ParsedUrl) -> List[U8] {
+	let out: List[U8] = List[U8].WithCapacity(256 + req.body.Len())
+	OtlpBuildRequestBytesInto(req, u, out)
 	out
 }
 
@@ -499,6 +619,10 @@ fun OtlpSendAll(conn: net.TcpStream, data: String) -> Unit ! String {
 }
 
 fun OtlpSendPlainRequest(conn: net.TcpStream, req: OtlpHttpRequest, u: http.ParsedUrl) -> Unit ! String {
+	if req.body.Len() <= 65536 {
+		let wire = OtlpBuildRequestBytes(req, u)
+		return OtlpSendAllBytes(conn, wire.AsSlice())
+	}
 	let head = FormatOtlpHttp11Head(req, u)
 	try OtlpSendAllBytes(conn, head.Bytes())
 	if req.body.Len() > 0 {

@@ -14,6 +14,12 @@ pub const TRACE_FLAG_SAMPLED: U8 = 0x01
 /// W3C Trace Context Level 2 trace flag bit indicating the `trace-id` was randomly generated (`0x02`).
 pub const TRACE_FLAG_RANDOM: U8 = 0x02
 
+struct HexU64Result {
+	val: U64
+	ok: Bool
+}
+
+@NoGC
 fun LowerHexVal(b: U8) -> I64 {
 	if b >= b'0' && b <= b'9' {
 		return (b - b'0') as I64
@@ -24,49 +30,44 @@ fun LowerHexVal(b: U8) -> I64 {
 	-1
 }
 
-fun LowerHexChar(n: U64) -> U8 {
-	let v = (n & (0xF as U64)) as I64
-	if v < 10 {
-		(b'0' as I64 + v) as U8
-	} else {
-		(b'a' as I64 + (v - 10)) as U8
+@NoGC
+fun ParseHexU64LowerSlice(bytes: Slice[U8], start: I64, len: I64) -> HexU64Result {
+	if start < 0 || len < 0 || start + len > bytes.Len() {
+		return HexU64Result{ val: 0u64; ok: false }
 	}
-}
-
-fun ParseHexU64Lower(s: String, start: I64, len: I64) -> U64 ! OtelError {
-	if start < 0 || start + len > s.Len() {
-		return .Err(OtelError.New(.Parse, "otel: hex slice out of bounds"))
-	}
-	var acc: U64 = 0 as U64
-	var i = 0
+	var acc: U64 = 0u64
+	var i: I64 = 0
 	for i < len {
-		let d = LowerHexVal(s.ByteAt(start + i))
+		let d = LowerHexVal(bytes[start + i])
 		if d < 0 {
-			return .Err(OtelError.New(.Parse, "otel: invalid lowercase hex character"))
+			return HexU64Result{ val: 0u64; ok: false }
 		}
-		acc = (acc << (4 as U64)) | (d as U64)
+		acc = (acc << 4u64) | (d as U64)
 		i += 1
 	}
-	.Ok(acc)
+	HexU64Result{ val: acc; ok: true }
 }
 
 const HEX_LOWER_BYTES: Slice[U8] = b"0123456789abcdef"
 
 @NoGC
 fun WriteHexU64ToSlice(buf: Slice[U8], off: I64, v: U64) {
-	// SAFETY: callers always pass a buffer with `buf.Len() - off >= 16`.
-	var i: I64 = 0
-	for i < 16 {
-		let shift = (60 - i * 4) as U64
-		buf[off + i] = HEX_LOWER_BYTES[((v >> shift) & 0xFu64) as I64]
-		i += 1
-	}
-}
-
-fun AppendHexU64(sb: StringBuilder, v: U64) {
-	let buf = Array[U8, 16].Zero()
-	WriteHexU64ToSlice(buf.AsSlice(), 0, v)
-	sb.AppendSlice(buf.AsSlice())
+	buf[off + 15] = HEX_LOWER_BYTES[(v & 0xFu64) as I64]
+	buf[off + 14] = HEX_LOWER_BYTES[((v >> 4u64) & 0xFu64) as I64]
+	buf[off + 13] = HEX_LOWER_BYTES[((v >> 8u64) & 0xFu64) as I64]
+	buf[off + 12] = HEX_LOWER_BYTES[((v >> 12u64) & 0xFu64) as I64]
+	buf[off + 11] = HEX_LOWER_BYTES[((v >> 16u64) & 0xFu64) as I64]
+	buf[off + 10] = HEX_LOWER_BYTES[((v >> 20u64) & 0xFu64) as I64]
+	buf[off + 9] = HEX_LOWER_BYTES[((v >> 24u64) & 0xFu64) as I64]
+	buf[off + 8] = HEX_LOWER_BYTES[((v >> 28u64) & 0xFu64) as I64]
+	buf[off + 7] = HEX_LOWER_BYTES[((v >> 32u64) & 0xFu64) as I64]
+	buf[off + 6] = HEX_LOWER_BYTES[((v >> 36u64) & 0xFu64) as I64]
+	buf[off + 5] = HEX_LOWER_BYTES[((v >> 40u64) & 0xFu64) as I64]
+	buf[off + 4] = HEX_LOWER_BYTES[((v >> 44u64) & 0xFu64) as I64]
+	buf[off + 3] = HEX_LOWER_BYTES[((v >> 48u64) & 0xFu64) as I64]
+	buf[off + 2] = HEX_LOWER_BYTES[((v >> 52u64) & 0xFu64) as I64]
+	buf[off + 1] = HEX_LOWER_BYTES[((v >> 56u64) & 0xFu64) as I64]
+	buf[off] = HEX_LOWER_BYTES[((v >> 60u64) & 0xFu64) as I64]
 }
 
 fun TrimHttpOws(s: String) -> String {
@@ -154,20 +155,21 @@ fun SecureRandomBytes(count: I64) -> List[U8] {
 	}
 }
 
-fun AsciiEqIgnoreCase(a: String, b: String) -> Bool {
+@NoGC
+fun AsciiEqIgnoreCaseBytes(a: Slice[U8], b: Slice[U8]) -> Bool {
 	let n = a.Len()
 	if b.Len() != n {
 		return false
 	}
-	var i = 0
+	var i: I64 = 0
 	for i < n {
-		var ca = a.ByteAt(i)
-		var cb = b.ByteAt(i)
+		var ca = a[i]
+		var cb = b[i]
 		if ca >= b'A' && ca <= b'Z' {
-			ca += 32
+			ca += 32u8
 		}
 		if cb >= b'A' && cb <= b'Z' {
-			cb += 32
+			cb += 32u8
 		}
 		if ca != cb {
 			return false
@@ -175,6 +177,10 @@ fun AsciiEqIgnoreCase(a: String, b: String) -> Bool {
 		i += 1
 	}
 	true
+}
+
+fun AsciiEqIgnoreCase(a: String, b: String) -> Bool {
+	AsciiEqIgnoreCaseBytes(a.Bytes(), b.Bytes())
 }
 
 // ============================================================================
@@ -205,15 +211,22 @@ def TraceId {
 	/// Parses a 32-character lowercase hex string into a `TraceId`, rejecting invalid hex or all-zero.
 
 	pub fun FromHex(hex: String) -> TraceId ! OtelError {
-		if hex.Len() != 32 {
+		let bytes = hex.Bytes()
+		if bytes.Len() != 32 {
 			return .Err(OtelError.New(.InvalidInput, "otel: trace id hex must be 32 characters"))
 		}
-		let hi = try ParseHexU64Lower(hex, 0, 16)
-		let lo = try ParseHexU64Lower(hex, 16, 16)
-		if hi == 0 as U64 && lo == 0 as U64 {
+		let hiRes = ParseHexU64LowerSlice(bytes, 0, 16)
+		if !hiRes.ok {
+			return .Err(OtelError.New(.Parse, "otel: invalid lowercase hex character"))
+		}
+		let loRes = ParseHexU64LowerSlice(bytes, 16, 16)
+		if !loRes.ok {
+			return .Err(OtelError.New(.Parse, "otel: invalid lowercase hex character"))
+		}
+		if hiRes.val == 0u64 && loRes.val == 0u64 {
 			return .Err(OtelError.New(.InvalidInput, "otel: trace id must not be all zeros"))
 		}
-		.Ok(TraceId{ hi: hi; lo: lo })
+		.Ok(TraceId{ hi: hiRes.val; lo: loRes.val })
 	}
 
 	/// Constructs a `TraceId` from 16 big-endian bytes, rejecting wrong length or all-zero.
@@ -320,14 +333,18 @@ def SpanId {
 	/// Parses a 16-character lowercase hex string into a `SpanId`, rejecting invalid hex or all-zero.
 
 	pub fun FromHex(hex: String) -> SpanId ! OtelError {
-		if hex.Len() != 16 {
+		let bytes = hex.Bytes()
+		if bytes.Len() != 16 {
 			return .Err(OtelError.New(.InvalidInput, "otel: span id hex must be 16 characters"))
 		}
-		let v = try ParseHexU64Lower(hex, 0, 16)
-		if v == 0 as U64 {
+		let vRes = ParseHexU64LowerSlice(bytes, 0, 16)
+		if !vRes.ok {
+			return .Err(OtelError.New(.Parse, "otel: invalid lowercase hex character"))
+		}
+		if vRes.val == 0u64 {
 			return .Err(OtelError.New(.InvalidInput, "otel: span id must not be all zeros"))
 		}
-		.Ok(SpanId{ val: v })
+		.Ok(SpanId{ val: vRes.val })
 	}
 
 	/// Constructs a `SpanId` from 8 big-endian bytes, rejecting wrong length or all-zero.
@@ -459,11 +476,11 @@ def TraceFlags {
 	/// Returns the 2-character lowercase hex representation.
 
 	pub fun ToHex(self) -> String {
-		let sb = StringBuilder.New()
-		let v = self.bits as U64
-		sb.AppendByte(LowerHexChar(v >> (4 as U64)))
-		sb.AppendByte(LowerHexChar(v))
-		sb.Build()
+		var buf = Array[U8, 2].Zero()
+		let v = self.bits as I64
+		buf[0] = HEX_LOWER_BYTES[(v >> 4) & 0xF]
+		buf[1] = HEX_LOWER_BYTES[v & 0xF]
+		String.FromBytes(buf.AsSlice())
 	}
 }
 

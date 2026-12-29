@@ -1,16 +1,51 @@
-//! Multi-threaded mutex wrapper for `otel` spans, providers, meters, and instruments.
+//! Multi-threaded adaptive spin+yield mutex wrapper for `otel` spans, providers, meters, and instruments.
 @file:When(BuildTarget.HAS_THREADS)
 
+import core.arch
+import core.atomic
+import std.runtime
+
+struct OtelBox[T] {
+	locked: atomic.Bool
+	val: ^T
+}
+
 struct OtelMutex[T] {
-	inner: Mutex[T]
+	inner: ^OtelBox[T]
 }
 
 def[T] OtelMutex[T] {
 	fun New(val: T) -> OtelMutex[T] {
-		OtelMutex[T]{ inner: Mutex[T].New(val) }
+		OtelMutex[T]{
+			inner: box OtelBox[T]{ locked: atomic.Bool.New(false); val: box val }
+		}
+	}
+
+	fun LockBox(self) -> ^T {
+		let b = self.inner
+		if !b.locked.CompareExchange(false, true) {
+			var spins: I64 = 0
+			for !b.locked.CompareExchange(false, true) {
+				if spins < 32 {
+					arch.SpinHint()
+					spins += 1
+				} else {
+					runtime.Yield()
+					spins = 0
+				}
+			}
+		}
+		b.val
+	}
+
+	fun UnlockBox(self) {
+		self.inner.locked.Store(false)
 	}
 
 	fun With[R](self, f: (^T) -> R) -> R {
-		self.inner.With(f)
+		let ptr = self.LockBox()
+		let res = f(ptr)
+		self.UnlockBox()
+		res
 	}
 }

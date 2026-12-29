@@ -10,6 +10,12 @@ def[T] OtelMutex[T] {
 		OtelMutex[T]{ val: box val }
 	}
 
+	fun LockBox(self) -> ^T {
+		self.val
+	}
+
+	fun UnlockBox(self) {}
+
 	fun With[R](self, f: (^T) -> R) -> R {
 		f(self.val)
 	}

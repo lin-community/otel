@@ -17,7 +17,21 @@ fun BenchTraceparentParseAndFormat(b: ^testing.Bench) {
 }
 
 @Bench
-fun BenchEncodeTracesJsonSmallBatch(b: ^testing.Bench) {
+fun BenchTraceparentParseAndFormatInto(b: ^testing.Bench) {
+	let header = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+	let buf: List[U8] = List[U8].WithCapacity(64)
+	b.Iter { =>
+		match ParseTraceparent(header) {
+			.Ok(ctx) => {
+				FormatTraceparentInto(ctx, buf)
+				b.Keep(buf.Len())
+			}
+			.Err(_) => b.Keep(0)
+		}
+	}
+}
+
+fun BenchMakeSmallSpans() -> List[SpanData] {
 	let tid = match TraceId.FromHex("4bf92f3577b34da6a3ce929d0e0e4736") {
 		.Ok(v) => v
 		.Err(_) => TraceId.Zero()
@@ -51,9 +65,26 @@ fun BenchEncodeTracesJsonSmallBatch(b: ^testing.Bench) {
 		})
 		i += 1
 	}
+	spans
+}
+
+@Bench
+fun BenchEncodeTracesJsonSmallBatch(b: ^testing.Bench) {
+	let spans = BenchMakeSmallSpans()
 	b.Iter { =>
 		let json = EncodeTracesJson(spans)
 		b.Keep(json.Len())
+	}
+}
+
+@Bench
+fun BenchEncodeTracesJsonSmallBatchToBuilder(b: ^testing.Bench) {
+	let spans = BenchMakeSmallSpans()
+	let sb = StringBuilder.WithCapacity(16384)
+	b.Iter { =>
+		sb.Clear()
+		EncodeTracesJsonToBuilder(spans, sb)
+		b.Keep(sb.Len())
 	}
 }
 
@@ -110,10 +141,41 @@ fun BenchBatchQueueDrainLarge(b: ^testing.Bench) {
 }
 
 @Bench
+fun BenchBatchQueueDrainLargeInto(b: ^testing.Bench) {
+	let res = Resource.New("bench-queue-svc")
+	let spans = BenchMakeQueueSpans(2048)
+	let tp = TracerProvider.New(res).WithMaxBatchSize(64).WithMaxQueueSize(4096)
+	let batch: List[SpanData] = List[SpanData].WithCapacity(64)
+	b.Iter { =>
+		tp.RequeueBatch(spans)
+		var drained: I64 = 0
+		for {
+			let n = tp.DrainBatchInto(64, batch)
+			if n == 0 {
+				break
+			}
+			drained += n
+		}
+		b.Keep(drained)
+	}
+}
+
+@Bench
 fun BenchEncodeTracesJsonLargeBatch(b: ^testing.Bench) {
 	let spans = BenchMakeQueueSpans(256)
 	b.Iter { =>
 		let json = EncodeTracesJson(spans)
 		b.Keep(json.Len())
+	}
+}
+
+@Bench
+fun BenchEncodeTracesJsonLargeBatchToBuilder(b: ^testing.Bench) {
+	let spans = BenchMakeQueueSpans(256)
+	let sb = StringBuilder.WithCapacity(73728)
+	b.Iter { =>
+		sb.Clear()
+		EncodeTracesJsonToBuilder(spans, sb)
+		b.Keep(sb.Len())
 	}
 }

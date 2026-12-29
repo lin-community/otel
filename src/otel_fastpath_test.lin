@@ -1,0 +1,293 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+@Test
+fun TestTraceparentZeroAllocAndEdgeCases(t: ^testing.Test) {
+	let cases = [
+		"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+		"00-00000000000000000000000000000001-0000000000000001-00",
+		"00-ffffffffffffffffffffffffffffffff-ffffffffffffffff-03",
+		" \t 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-02 \t ",
+		"01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-ext123",
+	]
+	let sb = StringBuilder.WithCapacity(64)
+	let out: List[U8] = List[U8].WithCapacity(64)
+	var i: I64 = 0
+	for i < cases.Len() {
+		let ctx = match ParseTraceparent(cases[i]) {
+			.Ok(c) => c
+			.Err(e) => {
+				t.Fail("unexpected ParseTraceparent failure: " + e.ToString())
+				return
+			}
+		}
+		t.Assert(ctx.IsRemote(), "parsed traceparent must be remote")
+		t.Assert(ctx.traceState.IsEmpty(), "parsed traceparent has empty tracestate")
+		t.Assert(ctx.traceState.Len() == 0, "empty tracestate len 0")
+		t.Assert(ctx.traceState == TraceState.Empty(), "empty tracestate eq")
+		let formatted = FormatTraceparent(ctx)
+		sb.Clear()
+		AppendTraceparent(sb, ctx)
+		t.Assert(sb.Build() == formatted, "AppendTraceparent parity")
+		FormatTraceparentInto(ctx, out)
+		t.Assert(String.FromBytes(out.AsSlice()) == formatted, "FormatTraceparentInto parity")
+		i += 1
+	}
+
+	let invalid = [
+		"",
+		"   ",
+		"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-extra",
+		"01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-",
+		"ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+		"00-00000000000000000000000000000000-00f067aa0ba902b7-01",
+		"00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01",
+		"00-4BF92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+		"00_4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+	]
+	var j: I64 = 0
+	for j < invalid.Len() {
+		match ParseTraceparent(invalid[j]) {
+			.Ok(_) => t.Fail("expected invalid traceparent to fail: " + invalid[j])
+			.Err(_) => {}
+		}
+		j += 1
+	}
+}
+
+@Test
+fun TestTracerProviderRingBufferWraparoundAndDrainInto(t: ^testing.Test) {
+	let tp = TracerProvider.New(Resource.New("ring-svc")).WithMaxQueueSize(8)
+	let tr = tp.Tracer("ring.scope")
+
+	// Push 5 spans: 0..4
+	var i: I64 = 0
+	for i < 5 {
+		let sp = tr.StartSpan("s" + i.ToString())
+		sp.EndAt(1000 + i)
+		i += 1
+	}
+	t.Assert(tp.PendingCount() == 5, "pending 5")
+
+	// Drain 3 into reusable buffer: expect 0, 1, 2 (head advances to 3, len=2)
+	let buf: List[SpanData] = List[SpanData].WithCapacity(8)
+	let d1 = tp.DrainBatchInto(3, buf)
+	t.Assert(d1 == 3 && buf.Len() == 3, "drained 3")
+	t.Assert(buf[0].name == "s0" && buf[1].name == "s1" && buf[2].name == "s2", "s0..s2")
+	t.Assert(tp.PendingCount() == 2, "pending 2")
+
+	// Push 8 more (5..12): ring wraps around, capacity caps at 8 so 6 fit (5..10) and 2 drop (11, 12).
+	for i < 13 {
+		let sp = tr.StartSpan("s" + i.ToString())
+		sp.EndAt(1000 + i)
+		i += 1
+	}
+	t.Assert(tp.PendingCount() == 8, "pending 8")
+	t.Assert(tp.DroppedCount() == 2, "dropped 2")
+
+	// Drain 4 then 4 via DrainBatchInto: expect s3..s10 in strict FIFO order.
+	let d2 = tp.DrainBatchInto(4, buf)
+	t.Assert(d2 == 4, "drained 4")
+	t.Assert(buf[0].name == "s3" && buf[1].name == "s4" && buf[2].name == "s5" && buf[3].name == "s6", "s3..s6")
+
+	let d3 = tp.DrainBatchInto(10, buf)
+	t.Assert(d3 == 4, "drained remaining 4")
+	t.Assert(buf[0].name == "s7" && buf[1].name == "s8" && buf[2].name == "s9" && buf[3].name == "s10", "s7..s10")
+	t.Assert(tp.PendingCount() == 0, "pending 0")
+	t.Assert(tp.DrainBatchInto(4, buf) == 0 && buf.Len() == 0, "drain empty")
+
+	// Test wrap-around growth when ringHead > 0 and maxQueueSize > initial ring len.
+	let tp2 = TracerProvider.New(Resource.New("grow-svc")).WithMaxQueueSize(16)
+	let tr2 = tp2.Tracer("grow.scope")
+	var k: I64 = 0
+	for k < 6 {
+		tr2.StartSpan("g" + k.ToString()).EndAt(2000 + k)
+		k += 1
+	}
+	let headBatch = tp2.DrainBatch(3)
+	t.Assert(headBatch.Len() == 3 && headBatch[0].name == "g0" && headBatch[2].name == "g2", "g0..g2")
+	for k < 16 {
+		tr2.StartSpan("g" + k.ToString()).EndAt(2000 + k)
+		k += 1
+	}
+	t.Assert(tp2.PendingCount() == 13, "pending 13")
+	// Requeue headBatch (3 items) at front of wrapped queue -> 16 total, 0 dropped.
+	tp2.RequeueBatch(headBatch)
+	t.Assert(tp2.PendingCount() == 16 && tp2.DroppedCount() == 0, "requeued 16")
+	let all = tp2.DrainAll()
+	t.Assert(all.Len() == 16, "drain all 16")
+	var m: I64 = 0
+	for m < 16 {
+		t.Assert(all[m].name == "g" + m.ToString(), "fifo g" + m.ToString())
+		m += 1
+	}
+}
+
+@Test
+fun TestOtlpJsonToBuilderAndMultiGroupParity(t: ^testing.Test) {
+	let tid = match TraceId.FromHex("4bf92f3577b34da6a3ce929d0e0e4736") {
+		.Ok(v) => v
+		.Err(_) => TraceId.Zero()
+	}
+	let sid = match SpanId.FromHex("00f067aa0ba902b7") {
+		.Ok(v) => v
+		.Err(_) => SpanId.Zero()
+	}
+	let resA = Resource.New("svc-a").WithServiceVersion("1.0")
+	let resB = Resource.New("svc-b").WithServiceVersion("2.0")
+	let scopeA = InstrumentationScope.New("scope.a", "0.1")
+	let scopeB = InstrumentationScope.New("scope.b", "0.2")
+	let ts = match TraceState.Parse("vendor=val1,other=val2") {
+		.Ok(v) => v
+		.Err(_) => TraceState.Empty()
+	}
+
+	// Empty batch parity
+	let sb = StringBuilder.New()
+	let emptySpans: List[SpanData] = []
+	EncodeTracesJsonToBuilder(emptySpans, sb)
+	t.Assert(sb.Build() == EncodeTracesJson(emptySpans), "empty spans parity")
+
+	// Single-group fast path parity (including negative I64, I64.MIN, escapes, events, links, error status)
+	let singleBatch = [
+		SpanData{
+			context: SpanContext.New(tid, sid, TraceFlags.Sampled(), ts, false)
+			parentSpanId: sid
+			name: "quote\"slash\\nl\nctrl\x01"
+			kind: SpanKind.Server
+			startTimeUnixNanos: 1710000000000000000
+			endTimeUnixNanos: 1710000000050000000
+			attributes: [
+				Attribute.Int("zero", 0),
+				Attribute.Int("neg", -42),
+				Attribute.Int("min_i64", -9223372036854775807 - 1),
+				Attribute.Float("nan", 0.0 / 0.0),
+				Attribute.Float("pos_inf", 1.0 / 0.0),
+				Attribute.Float("neg_inf", -1.0 / 0.0),
+				Attribute.StrArray("tags", ["a\"b", "c\\d"]),
+				Attribute.IntArray("nums", [-1, 0, 100]),
+			]
+			events: [
+				SpanEvent.New("ev\t1", 1710000000010000000, [Attribute.Bool("ok", true)]),
+			]
+			links: [
+				SpanLink.New(
+					SpanContext.New(tid, sid, TraceFlags.None(), TraceState.Empty(), true),
+					[],
+				),
+			]
+			status: SpanStatus.Error("boom\r\n")
+			resource: resA
+			scope: scopeA
+		},
+		SpanData{
+			context: SpanContext.New(tid, sid, TraceFlags.FromByte(0x03u8), TraceState.Empty(), false)
+			parentSpanId: SpanId.Zero()
+			name: "second-span"
+			kind: SpanKind.Client
+			startTimeUnixNanos: 1710000000050000000
+			endTimeUnixNanos: 1710000000060000000
+			attributes: []
+			events: []
+			links: []
+			status: SpanStatus.Ok
+			resource: resA
+			scope: scopeA
+		},
+	]
+	sb.Clear()
+	EncodeTracesJsonToBuilder(singleBatch, sb)
+	let singleJson = sb.Build()
+	t.Assert(singleJson == EncodeTracesJson(singleBatch), "single batch parity")
+	t.Assert(singleJson.Contains(#""intValue":"-9223372036854775808""#), "I64.MIN must encode accurately")
+	t.Assert(singleJson.Contains(#""intValue":"0""#), "zero must encode accurately")
+	t.Assert(singleJson.Contains(#""intValue":"-42""#), "negative int must encode accurately")
+	t.Assert(singleJson.Contains(#"\u0001"#), "control char must be unicode-escaped")
+
+	// Multi-group interleaved batch (resA/scopeA, resB/scopeB, resA/scopeA)
+	let multiBatch = [
+		singleBatch[0],
+		SpanData{
+			context: SpanContext.New(tid, sid, TraceFlags.Sampled(), TraceState.Empty(), false)
+			parentSpanId: SpanId.Zero()
+			name: "other-svc"
+			kind: SpanKind.Producer
+			startTimeUnixNanos: 10
+			endTimeUnixNanos: 20
+			attributes: []
+			events: []
+			links: []
+			status: SpanStatus.Unset
+			resource: resB
+			scope: scopeB
+		},
+		singleBatch[1],
+	]
+	sb.Clear()
+	EncodeTracesJsonToBuilder(multiBatch, sb)
+	let multiJson = sb.Build()
+	t.Assert(multiJson == EncodeTracesJson(multiBatch), "multi batch parity")
+	t.Assert(multiJson.Contains("svc-a"), "multi batch includes svc-a")
+	t.Assert(multiJson.Contains("svc-b"), "multi batch includes svc-b")
+
+	// Metrics ToBuilder parity
+	let mp = MeterProvider.NewWithStartTime(resA, 1710000000000000000)
+	let meter = mp.MeterWithVersion("bench.metrics", "0.2.3")
+	meter.Counter("reqs", "total", "1").Add(5.0, [Attribute.Str("k", "v")])
+	meter.UpDownCounter("inflight", "", "").Add(-2.0, [])
+	meter.Gauge("temp", "", "C").Set(21.5, [])
+	meter.HistogramWithBounds("dur", "", "ms", [10.0, 100.0]).Record(25.0, [])
+	let rm = mp.CollectMetricsAt(1710000005000000000)
+	sb.Clear()
+	EncodeMetricsJsonToBuilder(rm, sb)
+	t.Assert(sb.Build() == EncodeMetricsJson(rm), "metrics ToBuilder parity")
+	sb.Clear()
+	EncodeResourceMetricsListJsonToBuilder([rm, rm], sb)
+	t.Assert(sb.Build() == EncodeResourceMetricsListJson([rm, rm]), "metrics list ToBuilder parity")
+}
+
+@Test
+fun TestParseOtlpPartialSuccessFastAndFallbackParity(t: ^testing.Test) {
+	match ParseOtlpPartialSuccess("  { }  ", "rejectedSpans") {
+		.Ok(ps) => {
+			t.Assert(!ps.hasPartial && ps.rejectedCount == 0 && ps.errorMessage == "", "empty obj")
+		}
+		.Err(e) => t.Fail("empty obj failed: " + e)
+	}
+	match ParseOtlpPartialSuccess(#"{"partialSuccess":{"errorMessage":"throttled","rejectedSpans":"17"}}"#, "rejectedSpans") {
+		.Ok(ps) => {
+			t.Assert(ps.hasPartial && ps.rejectedCount == 17 && ps.errorMessage == "throttled", "reversed keys")
+		}
+		.Err(e) => t.Fail("reversed keys failed: " + e)
+	}
+	match ParseOtlpPartialSuccess(#"{"partialSuccess":{"rejectedDataPoints":4}}"#, "rejectedDataPoints") {
+		.Ok(ps) => {
+			t.Assert(ps.hasPartial && ps.rejectedCount == 4 && ps.errorMessage == "", "numeric rejectedDataPoints")
+		}
+		.Err(e) => t.Fail("numeric rejectedDataPoints failed: " + e)
+	}
+	match ParseOtlpPartialSuccess(#"{"partialSuccess":{}}"#, "rejectedSpans") {
+		.Ok(ps) => {
+			t.Assert(!ps.hasPartial && ps.rejectedCount == 0, "empty partialSuccess")
+		}
+		.Err(e) => t.Fail("empty partialSuccess failed: " + e)
+	}
+	// Invalid leading zero number must be rejected (falls back to std.json strict RFC 8259)
+	match ParseOtlpPartialSuccess(#"{"partialSuccess":{"rejectedSpans":01}}"#, "rejectedSpans") {
+		.Ok(_) => t.Fail("invalid leading zero JSON number must fail")
+		.Err(_) => {}
+	}
+	// Quoted leading zero string parses via fallback I64.Parse
+	match ParseOtlpPartialSuccess(#"{"partialSuccess":{"rejectedSpans":"01"}}"#, "rejectedSpans") {
+		.Ok(ps) => t.Assert(ps.rejectedCount == 1, "quoted 01")
+		.Err(e) => t.Fail("quoted 01 failed: " + e)
+	}
+	// Escaped quote in errorMessage falls back to std.json
+	match ParseOtlpPartialSuccess(#"{"partialSuccess":{"rejectedSpans":2,"errorMessage":"bad \"attr\""}}"#, "rejectedSpans") {
+		.Ok(ps) => {
+			t.Assert(ps.rejectedCount == 2 && ps.errorMessage == #"bad "attr""#, "escaped quote")
+		}
+		.Err(e) => t.Fail("escaped quote failed: " + e)
+	}
+}

@@ -6,7 +6,7 @@
 
 ## 功能特性
 
-- **100% 纯 Lin（`[pure]`）**：包内无 `std.ffi`、`@Extern` 或 `@Link`（仅依赖纯 Lin 的 `lin-community/tls >=0.5.0` 提供 HTTPS 支持）。核心 W3C Trace Context、Tracing SDK、Metrics SDK、结构化 `OtelError`/`OtelErrorKind` 以及 OTLP/HTTP JSON 编码器均与目标平台无关。`0.2.1` 已迁移弃用 `std` API，并在链路导出中采用栈缓冲十六进制格式化、批量 JSON 字符串分段写入与 resource/scope 分组复用。
+- **100% 纯 Lin（`[pure]`，`0 unsafe`）**：包内无 `std.ffi`、`@Extern`、`@Link` 或 `unsafe`（仅依赖纯 Lin 的 `lin-community/tls >=0.5.0` 提供 HTTPS 支持）。核心 W3C Trace Context、Tracing SDK、Metrics SDK、结构化 `OtelError`/`OtelErrorKind` 以及 OTLP/HTTP JSON 编码器均与目标平台无关。`0.2.3` 对核心热路径进行了深度优化：自适应自旋+让出锁（0 闭包/槽位分配）、O(1) 环形缓冲 span 队列（`DrainBatchInto`）、零分配 W3C `traceparent` 解析/格式化（`AppendTraceparent` / `FormatTraceparentInto`）、单组 OTLP JSON 直写快路径（`EncodeTracesJsonToBuilder` / `EncodeMetricsJsonToBuilder`）、零 DOM `partialSuccess` 快速解析以及单遍 HTTP/1.1 请求头拼装。
 - **结构化错误（`OtelError` / `OtelErrorKind`）**：核心可失败 API（`TraceId.From*`、`SpanId.From*`、`TraceState.Parse`/`Set`、`ParseTraceparent`、`OtlpValidateHeader`、`TracerProvider.FlushWith`）统一返回结构化 `OtelError`（`InvalidInput`、`InvalidConfig`、`Parse`、`LimitExceeded`、`Internal`），实现 `Eq` 与 `ToString`。
 - **W3C Trace Context Level 1（`traceparent` 与 `tracestate`）**：
   - `TraceId`（16 字节 / 32 位小写十六进制，拒绝全零，通过 `std.rand` 使用 CSPRNG 生成）
@@ -37,10 +37,10 @@
 
 ```toml
 [dependencies]
-"lin-community/otel" = "0.2.1"
+"lin-community/otel" = "0.2.3"
 ```
 
-要求 Lin `>=0.22.0`。依赖：`lin-community/tls >=0.5.0`。
+要求 Lin `>=0.22.0-rc.1`。依赖：`lin-community/tls >=0.5.0`。
 
 ```bash
 lin fetch
@@ -141,6 +141,26 @@ lin test --no-cache --race .
 ```bash
 lin bench . --samples 5 --time 200ms
 ```
+
+### 基准测试（`Lin 0.22.0-rc.1`，Apple M6 `aarch64-macos`，`samples=5, time=200ms`）
+
+| 基准项 | `0.2.2` 基线 | `0.2.3` | 加速比 | 每次分配（`0.2.2` → `0.2.3`） |
+| --- | ---: | ---: | ---: | --- |
+| `BenchBatchQueueDrainLargeInto`（复用 `DrainBatchInto`） | `481.0 us` | **`8.8 us`** | **54.66x** | `1.1 MB / 182` → **`0 B / 0`** |
+| `BenchParseOtlpPartialSuccess` | `2.3 us` | **`248.6 ns`** | **9.25x** | `1.5 KB / 8` → **`0 B / 0`** |
+| `BenchTraceparentParseAndFormatInto`（复用 `FormatTraceparentInto`） | `590.8 ns` | **`197.3 ns`** | **2.99x** | `112 B / 2` → **`0 B / 0`** |
+| `BenchTraceparentParseAndFormat` | `590.8 ns` | **`252.2 ns`** | **2.34x** | `112 B / 2` → **`65 B / 1`** |
+| `BenchBuildOtlpHttpRequestBytesInto`（复用 `List[U8]`） | `886.3 ns` | **`478.7 ns`** | **1.85x** | `496 B / 3` → **`0 B / 0`** |
+| `BenchEncodeTracesJsonSmallBatchToBuilder`（32 spans，复用 `StringBuilder`） | `38.5 us` | **`23.7 us`** | **1.62x** | `32.2 KB / 29` → **`0 B / 0`** |
+| `BenchEncodeTracesJsonLargeBatchToBuilder`（256 spans，复用 `StringBuilder`） | `136.6 us` | **`87.0 us`** | **1.57x** | `114.2 KB / 29` → **`0 B / 0`** |
+| `BenchEncodeTracesJsonSmallBatch`（32 spans） | `38.5 us` | **`25.2 us`** | **1.53x** | `32.2 KB / 29` → **`15.3 KB / 2`** |
+| `BenchEncodeTracesJsonLargeBatch`（256 spans） | `136.6 us` | **`91.0 us`** | **1.50x** | `114.2 KB / 29` → **`66.3 KB / 2`** |
+| `BenchEncodeMetricsJsonToBuilder`（复用 `StringBuilder`） | `3.6 us` | **`2.4 us`** | **1.50x** | `2.1 KB / 9` → **`0 B / 0`** |
+| `BenchFormatOtlpHttp11Head` | `745.6 ns` | **`523.7 ns`** | **1.42x** | `305 B / 4` → **`256 B / 1`** |
+| `BenchBatchQueueDrainLarge`（2048 spans / 64 每批） | `481.0 us` | **`352.6 us`** | **1.36x** | `1.1 MB / 182` → **`771.2 KB / 101`** |
+| `BenchEncodeMetricsJson` | `3.6 us` | **`2.7 us`** | **1.33x** | `2.1 KB / 9` → **`1.0 KB / 2`** |
+| `BenchBuildOtlpHttpRequestBytes` | `886.3 ns` | **`731.7 ns`** | **1.21x** | `496 B / 3` → **`368 B / 2`** |
+| `BenchLoopbackHttpOtlpExport`（16 spans TCP 回环） | `96.9 us` | **`86.6 us`** | **1.12x** | `47.6 KB / 72` → **`41.5 KB / 40`** |
 
 也可针对本地 OTLP/HTTP Collector（例如监听 `:14318` 的 `otel/opentelemetry-collector`）执行实时集成测试：
 

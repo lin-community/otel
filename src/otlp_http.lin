@@ -9,7 +9,9 @@ import std.net
 import std.os
 import std.strings
 
-pub const OTEL_SDK_VERSION: String = "0.2.2"
+pub const OTEL_SDK_VERSION: String = "0.2.3"
+
+const OTEL_USER_AGENT: String = "lin-otel/0.2.3"
 
 pub enum OtlpErrorKind {
 	InvalidConfig
@@ -299,7 +301,7 @@ def OtlpHttpExporter {
 		let hdrs: Map[String, String] = [:]
 		hdrs.Set("Content-Type", "application/json")
 		hdrs.Set("Accept", "application/json")
-		hdrs.Set("User-Agent", "lin-otel/" + OTEL_SDK_VERSION)
+		hdrs.Set("User-Agent", OTEL_USER_AGENT)
 		for k, v in self.config.headers {
 			hdrs.Set(k, v)
 		}
@@ -390,15 +392,20 @@ def OtlpHttpExporter {
 			return .Ok(0)
 		}
 		let batchSize = provider.MaxBatchSize()
+		let url = JoinEndpointPath(self.config.endpoint, self.config.tracesPath)
+		let batch: List[SpanData] = List[SpanData].WithCapacity(batchSize)
+		let sb = StringBuilder.WithCapacity(batchSize * 384 + 128)
 		var total: I64 = 0
 		for {
-			let batch = provider.DrainBatch(batchSize)
-			if batch.Len() == 0 {
+			let n = provider.DrainBatchInto(batchSize, batch)
+			if n == 0 {
 				break
 			}
-			match self.ExportSpans(batch) {
+			sb.Clear()
+			EncodeTracesJsonToBuilder(batch, sb)
+			match self.PostJson(url, sb.Build(), "rejectedSpans") {
 				.Ok(_) => {
-					total += batch.Len()
+					total += n
 				}
 				.Err(e) => {
 					provider.RequeueBatch(batch)

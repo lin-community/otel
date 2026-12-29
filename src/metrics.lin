@@ -130,19 +130,3 @@ pub struct ResourceMetrics {
 	pub resource: Resource
 	pub scopeMetrics: List[ScopeMetrics]
 }
-
-struct MetricSlot {
-	val: Metric
-}
-
-struct MetricF64Slot {
-	val: F64
-}
-
-struct MetricI64Slot {
-	val: I64
-}
-
-struct StringListSlot {
-	val: List[String]
-}

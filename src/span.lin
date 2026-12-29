@@ -22,7 +22,7 @@ pub struct Span {
 	provider: TracerProvider
 }
 
-fun SnapshotLocked(st: SpanInner) -> SpanData {
+fun SnapshotLocked(st: ^SpanInner) -> SpanData {
 	let eventsCopy: List[SpanEvent] = List[SpanEvent].WithCapacity(st.events.Len())
 	var ei = 0
 	for ei < st.events.Len() {
@@ -56,64 +56,53 @@ fun SnapshotLocked(st: SpanInner) -> SpanData {
 def Span {
 	/// Returns the immutable `SpanContext` identifying this span.
 	pub fun Context(self) -> SpanContext {
-		let out = box SpanContextSlot{ val: SpanContext.Empty() }
-		self.mu.With { st =>
-			out.val = st.context
-		}
-		out.val
+		let st = self.mu.LockBox()
+		let ctx = st.context
+		self.mu.UnlockBox()
+		ctx
 	}
 
 	/// Returns `true` if this span is sampled and has not yet ended.
 
 	pub fun IsRecording(self) -> Bool {
-		let out = box TraceBoolSlot{ val: false }
-		self.mu.With { st =>
-			out.val = st.context.IsSampled() && !st.ended
-		}
-		out.val
+		let st = self.mu.LockBox()
+		let rec = st.context.IsSampled() && !st.ended
+		self.mu.UnlockBox()
+		rec
 	}
 
 	/// Updates the span name (ignored if not recording).
 
 	pub fun SetName(self, name: String) {
-		self.mu.With { st =>
-			if !st.context.IsSampled() || st.ended {
-				return
-			}
-			var cur = *st
-			cur.name = name
-			*st = cur
+		let st = self.mu.LockBox()
+		if st.context.IsSampled() && !st.ended {
+			st.name = name
 		}
+		self.mu.UnlockBox()
 	}
 
 	/// Sets or updates a single attribute on the span (ignored if not recording).
 
 	pub fun SetAttribute(self, attr: Attribute) {
-		self.mu.With { st =>
-			if !st.context.IsSampled() || st.ended {
-				return
-			}
-			let cur = *st
-			UpsertAttribute(cur.attributes, attr)
-			*st = cur
+		let st = self.mu.LockBox()
+		if st.context.IsSampled() && !st.ended {
+			UpsertAttribute(st.attributes, attr)
 		}
+		self.mu.UnlockBox()
 	}
 
 	/// Sets or updates multiple attributes on the span (ignored if not recording).
 
 	pub fun SetAttributes(self, attrs: List[Attribute]) {
-		self.mu.With { st =>
-			if !st.context.IsSampled() || st.ended {
-				return
-			}
-			let cur = *st
+		let st = self.mu.LockBox()
+		if st.context.IsSampled() && !st.ended {
 			var i = 0
 			for i < attrs.Len() {
-				UpsertAttribute(cur.attributes, attrs[i])
+				UpsertAttribute(st.attributes, attrs[i])
 				i += 1
 			}
-			*st = cur
 		}
+		self.mu.UnlockBox()
 	}
 
 	/// Appends a timed event stamped with the current UTC wall clock (ignored if not recording).
@@ -125,14 +114,11 @@ def Span {
 	/// Appends a timed event with an explicit Unix nanosecond timestamp (ignored if not recording).
 
 	pub fun AddEventAt(self, name: String, timeUnixNanos: I64, attrs: List[Attribute]) {
-		self.mu.With { st =>
-			if !st.context.IsSampled() || st.ended {
-				return
-			}
-			let cur = *st
-			cur.events.Push(SpanEvent.New(name, timeUnixNanos, attrs))
-			*st = cur
+		let st = self.mu.LockBox()
+		if st.context.IsSampled() && !st.ended {
+			st.events.Push(SpanEvent.New(name, timeUnixNanos, attrs))
 		}
+		self.mu.UnlockBox()
 	}
 
 	/// Records an `"exception"` event with `exception.message` set to `message`.
@@ -153,22 +139,20 @@ def Span {
 	/// Sets the span status following OTel precedence rules (`Ok` cannot be overridden; `Unset` is ignored).
 
 	pub fun SetStatus(self, status: SpanStatus) {
-		self.mu.With { st =>
-			if !st.context.IsSampled() || st.ended {
-				return
-			}
-			match status {
-				.Unset => return
-				_ => {}
-			}
-			match st.status {
-				.Ok => return
-				_ => {}
-			}
-			var cur = *st
-			cur.status = status
-			*st = cur
+		match status {
+			.Unset => return
+			_ => {}
 		}
+		let st = self.mu.LockBox()
+		if st.context.IsSampled() && !st.ended {
+			match st.status {
+				.Ok => {}
+				_ => {
+					st.status = status
+				}
+			}
+		}
+		self.mu.UnlockBox()
 	}
 
 	/// Ends the span at the current UTC wall-clock timestamp and submits it to the `TracerProvider`.
@@ -181,24 +165,23 @@ def Span {
 	/// Ends the span at an explicit Unix nanosecond timestamp (clamped to `>= startTimeUnixNanos`).
 
 	pub fun EndAt(self, endTimeUnixNanos: I64) {
-		let snapSlot = box SpanDataSlot{ val: .None }
-		self.mu.With { st =>
-			if st.ended {
-				return
-			}
-			var cur = *st
-			cur.ended = true
-			cur.endTimeUnixNanos = if endTimeUnixNanos < cur.startTimeUnixNanos {
-				cur.startTimeUnixNanos
-			} else {
-				endTimeUnixNanos
-			}
-			*st = cur
-			if cur.context.IsSampled() {
-				snapSlot.val = .Some(SnapshotLocked(cur))
-			}
+		let st = self.mu.LockBox()
+		if st.ended {
+			self.mu.UnlockBox()
+			return
 		}
-		if let .Some(data) = snapSlot.val {
+		st.ended = true
+		st.endTimeUnixNanos = if endTimeUnixNanos < st.startTimeUnixNanos {
+			st.startTimeUnixNanos
+		} else {
+			endTimeUnixNanos
+		}
+		var snap: ?SpanData = .None
+		if st.context.IsSampled() {
+			snap = .Some(SnapshotLocked(st))
+		}
+		self.mu.UnlockBox()
+		if let .Some(data) = snap {
 			self.provider.OnSpanEnd(data)
 		}
 	}
@@ -206,14 +189,10 @@ def Span {
 	/// Returns a point-in-time `SpanData` snapshot of this span.
 
 	pub fun Snapshot(self) -> SpanData {
-		let snapSlot = box SpanDataSlot{ val: .None }
-		self.mu.With { st =>
-			snapSlot.val = .Some(SnapshotLocked(*st))
-		}
-		match snapSlot.val {
-			.Some(d) => d
-			.None => panic "otel: span snapshot unexpectedly empty"
-		}
+		let st = self.mu.LockBox()
+		let data = SnapshotLocked(st)
+		self.mu.UnlockBox()
+		data
 	}
 }
 

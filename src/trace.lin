@@ -274,32 +274,8 @@ struct MemorySpanExporterInner {
 	spans: List[SpanData]
 }
 
-struct SpanDataListSlot {
-	val: List[SpanData]
-}
-
 struct TraceI64Slot {
 	val: I64
-}
-
-struct TraceBoolSlot {
-	val: Bool
-}
-
-struct SpanContextSlot {
-	val: SpanContext
-}
-
-struct SpanDataSlot {
-	val: ?SpanData
-}
-
-struct ResourceSlot {
-	val: Resource
-}
-
-struct SamplerSlot {
-	val: Sampler
 }
 
 /// Thread-safe in-memory span exporter for unit tests and local diagnostics.
@@ -319,60 +295,49 @@ def MemorySpanExporter {
 	/// Appends a batch of completed spans to the in-memory store.
 
 	pub fun Export(self, spans: List[SpanData]) {
-		self.mu.With { st =>
-			let cur = *st
-			if spans.Len() > 0 {
-				cur.spans.Reserve(spans.Len())
-				cur.spans.AppendAll(spans)
-			}
-			*st = cur
+		if spans.Len() == 0 {
+			return
 		}
+		let st = self.mu.LockBox()
+		st.spans.Reserve(spans.Len())
+		st.spans.AppendAll(spans)
+		self.mu.UnlockBox()
 	}
 
 	/// Returns a snapshot copy of all exported spans.
 
 	pub fun Spans(self) -> List[SpanData] {
-		let empty: List[SpanData] = []
-		let out = box SpanDataListSlot{ val: empty }
-		self.mu.With { st =>
-			let copy: List[SpanData] = List[SpanData].WithCapacity(st.spans.Len())
-			copy.AppendAll(st.spans)
-			out.val = copy
-		}
-		out.val
+		let st = self.mu.LockBox()
+		let copy: List[SpanData] = List[SpanData].WithCapacity(st.spans.Len())
+		copy.AppendAll(st.spans)
+		self.mu.UnlockBox()
+		copy
 	}
 
 	/// Returns the number of spans currently stored.
 
 	pub fun Len(self) -> I64 {
-		let out = box TraceI64Slot{ val: 0 }
-		self.mu.With { st =>
-			out.val = st.spans.Len()
-		}
-		out.val
+		let st = self.mu.LockBox()
+		let n = st.spans.Len()
+		self.mu.UnlockBox()
+		n
 	}
 
 	/// Removes and returns all stored spans.
 
 	pub fun Drain(self) -> List[SpanData] {
-		let empty: List[SpanData] = []
-		let out = box SpanDataListSlot{ val: empty }
-		self.mu.With { st =>
-			var cur = *st
-			out.val = cur.spans
-			cur.spans = []
-			*st = cur
-		}
-		out.val
+		let st = self.mu.LockBox()
+		let out = st.spans
+		st.spans = []
+		self.mu.UnlockBox()
+		out
 	}
 
 	/// Clears all stored spans.
 
 	pub fun Reset(self) {
-		self.mu.With { st =>
-			var cur = *st
-			cur.spans = []
-			*st = cur
-		}
+		let st = self.mu.LockBox()
+		st.spans = []
+		self.mu.UnlockBox()
 	}
 }
