@@ -1,0 +1,16 @@
+//! Multi-threaded mutex wrapper for `otel` spans, providers, meters, and instruments.
+@file:When(BuildTarget.HAS_THREADS)
+
+struct OtelMutex[T] {
+	inner: Mutex[T]
+}
+
+def[T] OtelMutex[T] {
+	fun New(val: T) -> OtelMutex[T] {
+		OtelMutex[T]{ inner: Mutex[T].New(val) }
+	}
+
+	fun With[R](self, f: (^T) -> R) -> R {
+		self.inner.With(f)
+	}
+}

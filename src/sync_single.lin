@@ -1,0 +1,16 @@
+//! Single-threaded mutex fallback for targets without `BuildTarget.HAS_THREADS` (e.g. `wasm32-wasi`).
+@file:When(!BuildTarget.HAS_THREADS)
+
+struct OtelMutex[T] {
+	val: ^T
+}
+
+def[T] OtelMutex[T] {
+	fun New(val: T) -> OtelMutex[T] {
+		OtelMutex[T]{ val: box val }
+	}
+
+	fun With[R](self, f: (^T) -> R) -> R {
+		f(self.val)
+	}
+}

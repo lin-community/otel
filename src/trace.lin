@@ -304,7 +304,7 @@ struct SamplerSlot {
 
 /// Thread-safe in-memory span exporter for unit tests and local diagnostics.
 pub struct MemorySpanExporter {
-	mu: Mutex[MemorySpanExporterInner]
+	mu: OtelMutex[MemorySpanExporterInner]
 }
 
 def MemorySpanExporter {
@@ -312,7 +312,7 @@ def MemorySpanExporter {
 	pub fun New() -> MemorySpanExporter {
 		let empty: List[SpanData] = []
 		MemorySpanExporter{
-			mu: Mutex[MemorySpanExporterInner].New(MemorySpanExporterInner{ spans: empty })
+			mu: OtelMutex[MemorySpanExporterInner].New(MemorySpanExporterInner{ spans: empty })
 		}
 	}
 

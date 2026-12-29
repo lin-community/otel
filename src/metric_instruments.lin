@@ -66,10 +66,10 @@ fun NewNumberInstrumentInner(
 	isMonotonic: Bool,
 	isGauge: Bool,
 	startNs: I64,
-) -> Mutex[NumberInstrumentInner] {
+) -> OtelMutex[NumberInstrumentInner] {
 	let idx: Map[String, I64] = [:]
 	let ser: List[NumberSeries] = []
-	Mutex[NumberInstrumentInner].New(NumberInstrumentInner{
+	OtelMutex[NumberInstrumentInner].New(NumberInstrumentInner{
 		name: name
 		description: description
 		unit: unit
@@ -82,7 +82,7 @@ fun NewNumberInstrumentInner(
 	})
 }
 
-fun GetNumberSeriesValue(mu: Mutex[NumberInstrumentInner], attrs: List[Attribute]) -> F64 {
+fun GetNumberSeriesValue(mu: OtelMutex[NumberInstrumentInner], attrs: List[Attribute]) -> F64 {
 	let key = EncodeCanonicalAttrKey(CanonicalizeAttributes(attrs))
 	let out = box MetricF64Slot{ val: 0.0 }
 	mu.With { st =>
@@ -93,7 +93,7 @@ fun GetNumberSeriesValue(mu: Mutex[NumberInstrumentInner], attrs: List[Attribute
 	out.val
 }
 
-fun GetNumberDroppedSeries(mu: Mutex[NumberInstrumentInner]) -> I64 {
+fun GetNumberDroppedSeries(mu: OtelMutex[NumberInstrumentInner]) -> I64 {
 	let out = box MetricI64Slot{ val: 0 }
 	mu.With { st =>
 		out.val = st.droppedSeries
@@ -101,7 +101,7 @@ fun GetNumberDroppedSeries(mu: Mutex[NumberInstrumentInner]) -> I64 {
 	out.val
 }
 
-fun CollectNumberMetric(mu: Mutex[NumberInstrumentInner], timeUnixNanos: I64) -> Metric {
+fun CollectNumberMetric(mu: OtelMutex[NumberInstrumentInner], timeUnixNanos: I64) -> Metric {
 	let emptyPts: List[NumberDataPoint] = []
 	let out = box MetricSlot{
 		val: Metric{
@@ -130,7 +130,7 @@ fun CollectNumberMetric(mu: Mutex[NumberInstrumentInner], timeUnixNanos: I64) ->
 
 /// Monotonically increasing OpenTelemetry `Counter` instrument (non-negative float64 deltas).
 pub struct Counter {
-	mu: Mutex[NumberInstrumentInner]
+	mu: OtelMutex[NumberInstrumentInner]
 }
 
 def Counter {
@@ -178,7 +178,7 @@ def Counter {
 
 /// Non-monotonic OpenTelemetry `UpDownCounter` instrument supporting positive and negative deltas.
 pub struct UpDownCounter {
-	mu: Mutex[NumberInstrumentInner]
+	mu: OtelMutex[NumberInstrumentInner]
 }
 
 def UpDownCounter {
@@ -220,7 +220,7 @@ def UpDownCounter {
 
 /// Last-value OpenTelemetry `Gauge` instrument.
 pub struct Gauge {
-	mu: Mutex[NumberInstrumentInner]
+	mu: OtelMutex[NumberInstrumentInner]
 }
 
 def Gauge {
@@ -285,19 +285,22 @@ struct HistogramInner {
 }
 
 fun FindBucketIndex(bounds: List[F64], value: F64) -> I64 {
-	var i = 0
-	for i < bounds.Len() {
-		if value <= bounds[i] {
-			return i
+	var lo: I64 = 0
+	var hi: I64 = bounds.Len()
+	for lo < hi {
+		let mid = lo + (hi - lo) / 2
+		if value <= bounds[mid] {
+			hi = mid
+		} else {
+			lo = mid + 1
 		}
-		i += 1
 	}
-	bounds.Len()
+	lo
 }
 
 /// Explicit-bucket OpenTelemetry `Histogram` instrument tracking count, sum, min, max, and per-bucket counts.
 pub struct Histogram {
-	mu: Mutex[HistogramInner]
+	mu: OtelMutex[HistogramInner]
 }
 
 def Histogram {
@@ -306,7 +309,7 @@ def Histogram {
 		let idx: Map[String, I64] = [:]
 		let ser: List[HistogramSeries] = []
 		Histogram{
-			mu: Mutex[HistogramInner].New(HistogramInner{
+			mu: OtelMutex[HistogramInner].New(HistogramInner{
 				name: name
 				description: description
 				unit: unit

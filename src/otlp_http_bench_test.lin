@@ -1,4 +1,4 @@
-@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_NET)
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
 
 import std.http
 import std.net

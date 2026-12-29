@@ -1,5 +1,6 @@
 @file:When(BuildTarget.IS_TEST)
 
+import std.json
 import std.testing
 
 fun ApproxEq(a: F64, b: F64, eps: F64) -> Bool {
@@ -868,7 +869,7 @@ fun TestP0RandomFallbackObservable(t: ^testing.Test) {
 }
 
 @Test
-fun TestOpt7JsonControlEscapesExporterDrainConcurrencyAndNanInf(t: ^testing.Test) {
+fun TestOpt7JsonControlEscapesExporterDrainAndNanInf(t: ^testing.Test) {
 	// OT-OPT-7: AppendJsonStr escapes control chars.
 	let sb = StringBuilder.New()
 	AppendJsonStr(sb, "a\x08b\x0Cc\nd\re\tf\x01")
@@ -896,39 +897,9 @@ fun TestOpt7JsonControlEscapesExporterDrainConcurrencyAndNanInf(t: ^testing.Test
 	mem.Reset()
 	t.Equal(mem.Len(), 0)
 
-	// Concurrent shared Span and Meter mutations.
-	let mp = MeterProvider.NewWithStartTime(Resource.New("conc-svc"), 1710000000000000000)
-	let meter = mp.Meter("conc")
-	let counter = meter.Counter("conc.counter", "Concurrent", "1")
-	let sharedSpan = tr.StartSpan("concurrent-span")
-	let tasks: List[Task[I64]] = []
-	var ti: I64 = 0
-	for ti < 4 {
-		tasks.Push(spawn {
-			var k: I64 = 0
-			for k < 100 {
-				counter.Add(1.0, [Attribute.Str("worker", "w")])
-				sharedSpan.SetAttribute(Attribute.Int("count", k))
-				sharedSpan.AddEvent("tick", [Attribute.Int("k", k)])
-				k += 1
-			}
-			1
-		})
-		ti += 1
-	}
-	var joined: I64 = 0
-	var ji: I64 = 0
-	for ji < tasks.Len() {
-		joined += tasks[ji].Join()
-		ji += 1
-	}
-	t.Equal(joined, 4)
-	t.Assert(ApproxEq(counter.Get([Attribute.Str("worker", "w")]), 400.0, 1e-6), "concurrent counter == 400")
-	sharedSpan.End()
-	let snap = sharedSpan.Snapshot()
-	t.Equal(snap.events.Len(), 400)
-
 	// NaN/Inf boundary filtering.
+	let mp = MeterProvider.NewWithStartTime(Resource.New("nan-svc"), 1710000000000000000)
+	let meter = mp.Meter("nan")
 	let c = meter.Counter("nan.counter", "", "1")
 	let nan = 0.0 / 0.0
 	let inf = 1.0 / 0.0
@@ -1264,4 +1235,444 @@ fun TestOptLargeBatchEncodeAndRenderRegression(t: ^testing.Test) {
 	t.Equal(OptCountSubstr(metricsJson, #""asDouble""#), 300)
 	t.Equal(OptCountSubstr(metricsJson, #""startTimeUnixNano":""#), 300)
 	t.Assert(metricsJson.Contains(#""name":"opt.counter""#), "metric name rendered")
+}
+
+// ============================================================================
+// W3C Trace Context Level 1/2 Torture Vectors & Strict OTLP v1.3 JSON Validation
+// ============================================================================
+
+@Test
+fun TestW3cTraceContextLevel1And2Torture(t: ^testing.Test) {
+	// 1. W3C Level 2 random-trace-id flag bit (0x02) and unknown higher bits preserved without masking.
+	t.Equal(TRACE_FLAG_RANDOM as I64, 2)
+	let f02 = TraceFlags.FromByte(0x02)
+	t.Assert(!f02.IsSampled(), "0x02 is not sampled")
+	t.Assert(f02.IsRandom(), "0x02 has random-trace-id set")
+	t.Equal(f02.ToHex(), "02")
+	let f03 = f02.WithSampled(true)
+	t.Assert(f03.IsSampled() && f03.IsRandom(), "0x03 has both sampled and random")
+	t.Equal(f03.ToHex(), "03")
+	let f01 = f03.WithRandom(false)
+	t.Assert(f01.IsSampled() && !f01.IsRandom(), "WithRandom(false) clears only bit 1")
+	t.Equal(f01.ToHex(), "01")
+	let fHigh = TraceFlags.FromByte(0xFA)
+	t.Equal(fHigh.WithSampled(true).ToHex(), "fb")
+	t.Equal(fHigh.WithRandom(false).ToHex(), "f8")
+
+	// Round-trip traceparent with random-trace-id (0x02 / 0x03) and high bits (0xfe)
+	let tpRandomSampled = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-03"
+	match ParseTraceparent(tpRandomSampled) {
+		.Ok(ctx) => {
+			t.Assert(ctx.IsValid() && ctx.IsSampled() && ctx.traceFlags.IsRandom(), "0x03 flags preserved")
+			t.Equal(FormatTraceparent(ctx), tpRandomSampled)
+			// Child span derived from remote parent MUST preserve random-trace-id bit (0x02)
+			let tp = TracerProvider.New(Resource.New("w3c-l2"))
+			let tr = tp.Tracer("w3c.l2")
+			let child = tr.StartSpanFromContext("child-with-random-bit", ctx)
+			t.Assert(child.Context().IsSampled(), "child inherits sampled")
+			t.Assert(child.Context().traceFlags.IsRandom(), "child preserves W3C L2 random-trace-id bit 0x02")
+			t.Equal(child.Context().traceFlags.ToHex(), "03")
+			child.End()
+		}
+		.Err(e) => t.Fail("ParseTraceparent(0x03) failed: " + e.ToString())
+	}
+
+	// Unsampled parent with 0x02 preserves 0x02 on unsampled child span
+	match ParseTraceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-02") {
+		.Ok(ctx) => {
+			let tp = TracerProvider.New(Resource.New("w3c-l2-unsampled"))
+			let child = tp.Tracer("w3c.l2").StartSpanFromContext("unsampled-child", ctx)
+			t.Assert(!child.Context().IsSampled(), "unsampled child")
+			t.Assert(child.Context().traceFlags.IsRandom(), "unsampled child still preserves 0x02")
+			t.Equal(child.Context().traceFlags.ToHex(), "02")
+			child.End()
+		}
+		.Err(e) => t.Fail("ParseTraceparent(0x02) failed: " + e.ToString())
+	}
+
+	// 2. Future versions 01..fe accepted (exact 55 chars AND with -trailing extensions)
+	let validFuture: List[String] = [
+		"01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+		"02-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-03-future-a-b",
+		"fe-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-ff-ext",
+	]
+	var fi = 0
+	for fi < validFuture.Len() {
+		match ParseTraceparent(validFuture[fi]) {
+			.Ok(ctx) => {
+				t.Assert(ctx.IsValid(), "future version valid #" + fi.ToString())
+				t.Equal(ctx.traceId.ToHex(), "4bf92f3577b34da6a3ce929d0e0e4736")
+				t.Equal(ctx.spanId.ToHex(), "00f067aa0ba902b7")
+			}
+			.Err(e) => t.Fail("future version rejected #" + fi.ToString() + ": " + e.ToString())
+		}
+		fi += 1
+	}
+
+	// 3. Reject uppercase version, wrong lengths, ff version, all-zero IDs, bad delimiters
+	let badTraceparents: List[String] = [
+		"FF-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+		"0A-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+		"ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00",
+		"00-00000000000000000000000000000000-00f067aa0ba902b7-01",
+		"00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01",
+		"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-010",
+		"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b-01",
+		"00/4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+		"00-4bf92f3577b34da6a3ce929d0e0e4736_00f067aa0ba902b7-01",
+		"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7_01",
+	]
+	var bi = 0
+	for bi < badTraceparents.Len() {
+		if let .Ok(_) = ParseTraceparent(badTraceparents[bi]) {
+			t.Fail("expected rejection for bad traceparent: " + badTraceparents[bi])
+		}
+		bi += 1
+	}
+
+	// 4. tracestate 32-entry cap: 32 entries accepted, 33rd rejected with LimitExceeded
+	let sb32 = StringBuilder.New()
+	var k = 0
+	for k < 32 {
+		if k > 0 {
+			sb32.AppendByte(b',')
+		}
+		sb32.Append("k" + k.ToString() + "=v" + k.ToString())
+		k += 1
+	}
+	let raw32 = sb32.Build()
+	let ts32 = match TraceState.Parse(raw32) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("32-entry tracestate should succeed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(ts32.Len(), 32)
+
+	// 33rd entry in Parse MUST fail with LimitExceeded
+	match TraceState.Parse(raw32 + ",k32=v32") {
+		.Ok(_) => t.Fail("33-entry tracestate must be rejected")
+		.Err(e) => t.Assert(e.kind == OtelErrorKind.LimitExceeded, "expected LimitExceeded for 33 entries")
+	}
+
+	// Set on full 32-entry TraceState prepends new key and evicts oldest 32nd entry (k31)
+	let ts32Updated = match ts32.Set("newest", "ok") {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("Set on 32-entry tracestate failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(ts32Updated.Len(), 32)
+	t.Assert(ts32Updated.Get("newest") == .Some("ok"), "new entry inserted at head")
+	t.Assert(ts32Updated.Get("k31") == .None, "oldest tail entry evicted at cap 32")
+
+	// 5. tracestate key/value exact length and multi-tenant tenant@system bounds
+	let maxSimpleKey = "a" + "b".Repeat(255) // 256 chars
+	t.Assert(ValidateTraceStateKey(maxSimpleKey), "256-char simple key valid")
+	t.Assert(!ValidateTraceStateKey(maxSimpleKey + "c"), "257-char simple key rejected")
+
+	let maxTenant = "0" + "a".Repeat(240) // 241 chars, digit-start allowed for tenant
+	let maxSystem = "s" + "9".Repeat(13) // 14 chars, alpha-start required for system
+	t.Assert(ValidateTraceStateKey(maxTenant + "@" + maxSystem), "241@14 multi-tenant valid")
+	t.Assert(!ValidateTraceStateKey(maxTenant + "x@" + maxSystem), "242-char tenant rejected")
+	t.Assert(!ValidateTraceStateKey(maxTenant + "@" + maxSystem + "z"), "15-char system rejected")
+	t.Assert(!ValidateTraceStateKey("tenant@1sys"), "digit-start system rejected")
+
+	// Value length bounds (256 valid, 257 rejected), internal spaces allowed, trailing space rejected
+	let maxVal = "v".Repeat(256)
+	t.Assert(ValidateTraceStateValue(maxVal), "256-char value valid")
+	t.Assert(!ValidateTraceStateValue(maxVal + "x"), "257-char value rejected")
+	t.Assert(ValidateTraceStateValue(" leading and internal spaces"), "leading/internal spaces valid")
+	t.Assert(!ValidateTraceStateValue("trailing space "), "trailing space rejected")
+	t.Assert(!ValidateTraceStateValue("bad,comma"), "comma in value rejected")
+	t.Assert(!ValidateTraceStateValue("bad=eq"), "equals in value rejected")
+	t.Assert(!ValidateTraceStateValue("bad\x7Fdel"), "DEL 0x7f in value rejected")
+
+	// Case-insensitive HTTP extraction ignores invalid tracestate (including >32 entries) without dropping valid traceparent
+	let hdrs: Map[String, String] = [:]
+	hdrs.Set("tRaCePaReNt", " \t00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-03\t ")
+	hdrs.Set("TrAcEsTaTe", raw32 + ",overflow=1")
+	let ext = ExtractHeaders(hdrs)
+	t.Assert(ext.IsValid(), "valid traceparent survives overflowing tracestate")
+	t.Equal(ext.traceFlags.ToHex(), "03")
+	t.Assert(ext.traceState.IsEmpty(), "invalid tracestate ignored")
+}
+
+@Test
+fun TestOtlpJsonStrictStdJsonSchemaValidation(t: ^testing.Test) {
+	let tid = match TraceId.FromHex("0102030405060708090a0b0c0d0e0f10") {
+		.Ok(v) => v
+		.Err(_) => TraceId.Zero()
+	}
+	let parentSid = match SpanId.FromHex("1112131415161718") {
+		.Ok(v) => v
+		.Err(_) => SpanId.Zero()
+	}
+	let childSid = match SpanId.FromHex("2122232425262728") {
+		.Ok(v) => v
+		.Err(_) => SpanId.Zero()
+	}
+	let ts = match TraceState.Parse("rojo=00f067aa0ba902b7,congo=t61rcWkgMzE") {
+		.Ok(v) => v
+		.Err(_) => TraceState.Empty()
+	}
+	let res = Resource.New("strict-json-svc")
+		.WithServiceVersion("0.2.2")
+		.WithAttribute(Attribute.Str("env", "prod"))
+	let scope = InstrumentationScope.New("lin.otel.strict", "0.2.2")
+	let flags = TraceFlags.FromByte(TRACE_FLAG_SAMPLED | TRACE_FLAG_RANDOM)
+
+	let parentSpan = SpanData{
+		context: SpanContext.New(tid, parentSid, flags, ts, false)
+		parentSpanId: SpanId.Zero()
+		name: #"HTTP "GET" /v1/items\#nline2"#
+		kind: SpanKind.Server
+		startTimeUnixNanos: 1710000000000000000
+		endTimeUnixNanos: 1710000000050000000
+		attributes: [
+			Attribute.Str("http.method", "GET"),
+			Attribute.Bool("http.tls", true),
+			Attribute.Int("http.status_code", 200),
+			Attribute.Float("ratio", 0.25),
+			Attribute.StrArray("tags", ["alpha", "beta"]),
+			Attribute.IntArray("ports", [80, 443]),
+		]
+		events: [
+			SpanEvent.New("db.connect", 1710000000010000000, [Attribute.Str("host", "pg-1")]),
+		]
+		links: [
+			SpanLink.New(
+				SpanContext.New(tid, childSid, flags, TraceState.Empty(), true),
+				[Attribute.Str("rel", "batch")],
+			),
+		]
+		status: SpanStatus.Ok
+		resource: res
+		scope: scope
+	}
+	let childSpan = SpanData{
+		context: SpanContext.New(tid, childSid, flags, ts, false)
+		parentSpanId: parentSid
+		name: "SELECT items"
+		kind: SpanKind.Client
+		startTimeUnixNanos: 1710000000015000000
+		endTimeUnixNanos: 1710000000035000000
+		attributes: [Attribute.Str("db.system", "postgresql")]
+		events: []
+		links: []
+		status: SpanStatus.Error("timeout")
+		resource: res
+		scope: scope
+	}
+
+	// Strictly parse ExportTraceServiceRequest JSON via std.json
+	let traceJsonStr = EncodeTracesJson([parentSpan, childSpan])
+	let traceRoot = match json.Value.Parse(traceJsonStr) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("EncodeTracesJson produced invalid JSON: " + e.ToString())
+			return
+		}
+	}
+	let resSpans = match traceRoot.Get("resourceSpans") {
+		.Some(v) => match v.AsArr() {
+			.Some(a) => a
+			.None => {
+				t.Fail("resourceSpans must be array")
+				return
+			}
+		}
+		.None => {
+			t.Fail("missing resourceSpans")
+			return
+		}
+	}
+	t.Equal(resSpans.Len(), 1)
+	let scopeSpans = match resSpans[0].Get("scopeSpans") {
+		.Some(v) => match v.AsArr() {
+			.Some(a) => a
+			.None => {
+				t.Fail("scopeSpans must be array")
+				return
+			}
+		}
+		.None => {
+			t.Fail("missing scopeSpans")
+			return
+		}
+	}
+	t.Equal(scopeSpans.Len(), 1)
+	let scopeObj = match scopeSpans[0].Get("scope") {
+		.Some(v) => v
+		.None => {
+			t.Fail("missing scope")
+			return
+		}
+	}
+	t.Assert(scopeObj.GetStr("name") == .Some("lin.otel.strict"), "scope.name")
+	t.Assert(scopeObj.GetStr("version") == .Some("0.2.2"), "scope.version")
+	let jsonSpans = match scopeSpans[0].Get("spans") {
+		.Some(v) => match v.AsArr() {
+			.Some(a) => a
+			.None => {
+				t.Fail("spans must be array")
+				return
+			}
+		}
+		.None => {
+			t.Fail("missing spans")
+			return
+		}
+	}
+	t.Equal(jsonSpans.Len(), 2)
+	let jParent = jsonSpans[0]
+	t.Assert(jParent.GetStr("traceId") == .Some("0102030405060708090a0b0c0d0e0f10"), "parent traceId")
+	t.Assert(jParent.GetStr("spanId") == .Some("1112131415161718"), "parent spanId")
+	t.Assert(jParent.Get("parentSpanId") == .None, "root span omits parentSpanId")
+	t.Assert(jParent.GetStr("traceState") == .Some("rojo=00f067aa0ba902b7,congo=t61rcWkgMzE"), "parent traceState")
+	t.Assert(jParent.GetInt("flags") == .Some(3), "parent flags == 0x03")
+	t.Assert(jParent.GetStr("name") == .Some(#"HTTP "GET" /v1/items\#nline2"#), "unescaped span name roundtrip")
+	t.Assert(jParent.GetInt("kind") == .Some(2), "SERVER kind == 2")
+	t.Assert(jParent.GetStr("startTimeUnixNano") == .Some("1710000000000000000"), "startTimeUnixNano string")
+	t.Assert(jParent.GetStr("endTimeUnixNano") == .Some("1710000000050000000"), "endTimeUnixNano string")
+	match jParent.Get("status") {
+		.Some(st) => t.Assert(st.GetInt("code") == .Some(1), "parent status OK == 1")
+		.None => t.Fail("missing parent status")
+	}
+
+	let jChild = jsonSpans[1]
+	t.Assert(jChild.GetStr("parentSpanId") == .Some("1112131415161718"), "child parentSpanId")
+	t.Assert(jChild.GetInt("kind") == .Some(3), "CLIENT kind == 3")
+	match jChild.Get("status") {
+		.Some(st) => {
+			t.Assert(st.GetInt("code") == .Some(2), "child status ERROR == 2")
+			t.Assert(st.GetStr("message") == .Some("timeout"), "child status message")
+		}
+		.None => t.Fail("missing child status")
+	}
+
+	// Strictly parse ExportMetricsServiceRequest JSON via std.json
+	let mp = MeterProvider.NewWithStartTime(res, 1710000000000000000)
+	let meter = mp.MeterWithVersion("lin.otel.strict.meter", "0.2.2")
+	meter.Counter("http.requests", "Total requests", "1")
+		.Add(12.0, [Attribute.Str("method", "GET")])
+	meter.UpDownCounter("http.inflight", "In-flight", "1").Add(-2.0, [])
+	meter.Gauge("cpu.temp", "CPU temperature", "C").Set(64.5, [])
+	let hist = meter.HistogramWithBounds("http.latency", "Latency", "ms", [10.0, 50.0, 100.0])
+	hist.Record(5.0, [])
+	hist.Record(25.0, [])
+	hist.Record(120.0, [])
+
+	let metricsJsonStr = EncodeMetricsJson(mp.CollectMetricsAt(1710000005000000000))
+	let metricsRoot = match json.Value.Parse(metricsJsonStr) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("EncodeMetricsJson produced invalid JSON: " + e.ToString())
+			return
+		}
+	}
+	let resMetrics = match metricsRoot.Get("resourceMetrics") {
+		.Some(v) => match v.AsArr() {
+			.Some(a) => a
+			.None => {
+				t.Fail("resourceMetrics must be array")
+				return
+			}
+		}
+		.None => {
+			t.Fail("missing resourceMetrics")
+			return
+		}
+	}
+	t.Equal(resMetrics.Len(), 1)
+	let scopeMetrics = match resMetrics[0].Get("scopeMetrics") {
+		.Some(v) => match v.AsArr() {
+			.Some(a) => a
+			.None => {
+				t.Fail("scopeMetrics must be array")
+				return
+			}
+		}
+		.None => {
+			t.Fail("missing scopeMetrics")
+			return
+		}
+	}
+	t.Equal(scopeMetrics.Len(), 1)
+	let jMetrics = match scopeMetrics[0].Get("metrics") {
+		.Some(v) => match v.AsArr() {
+			.Some(a) => a
+			.None => {
+				t.Fail("metrics must be array")
+				return
+			}
+		}
+		.None => {
+			t.Fail("missing metrics")
+			return
+		}
+	}
+	t.Equal(jMetrics.Len(), 4)
+	// Counter (monotonic cumulative sum)
+	t.Assert(jMetrics[0].GetStr("name") == .Some("http.requests"), "counter name")
+	match jMetrics[0].Get("sum") {
+		.Some(s) => {
+			t.Assert(s.GetInt("aggregationTemporality") == .Some(2), "cumulative temporality == 2")
+			t.Assert(s.GetBool("isMonotonic") == .Some(true), "counter isMonotonic == true")
+		}
+		.None => t.Fail("missing sum for counter")
+	}
+	// UpDownCounter (non-monotonic cumulative sum)
+	match jMetrics[1].Get("sum") {
+		.Some(s) => {
+			t.Assert(s.GetBool("isMonotonic") == .Some(false), "updown isMonotonic == false")
+		}
+		.None => t.Fail("missing sum for updowncounter")
+	}
+	// Gauge
+	t.Assert(jMetrics[2].Get("gauge") != .None, "gauge object present")
+	// Histogram
+	match jMetrics[3].Get("histogram") {
+		.Some(h) => {
+			t.Assert(h.GetInt("aggregationTemporality") == .Some(2), "histogram cumulative temporality == 2")
+			match h.Get("dataPoints") {
+				.Some(dpVal) => match dpVal.AsArr() {
+					.Some(dps) => {
+						t.Equal(dps.Len(), 1)
+						t.Assert(dps[0].GetStr("count") == .Some("3"), #"histogram count == "3""#)
+						t.Assert(
+							dps[0].GetFloat("sum") == .Some(150.0) || dps[0].GetInt("sum") == .Some(150),
+							"histogram sum == 150",
+						)
+						t.Assert(
+							dps[0].GetFloat("min") == .Some(5.0) || dps[0].GetInt("min") == .Some(5),
+							"histogram min == 5",
+						)
+						t.Assert(
+							dps[0].GetFloat("max") == .Some(120.0) || dps[0].GetInt("max") == .Some(120),
+							"histogram max == 120",
+						)
+						match dps[0].Get("bucketCounts") {
+							.Some(bcVal) => match bcVal.AsArr() {
+								.Some(bc) => {
+									t.Equal(bc.Len(), 4)
+									t.Assert(bc[0].AsStr() == .Some("1"), "bucket 0")
+									t.Assert(bc[1].AsStr() == .Some("1"), "bucket 1")
+									t.Assert(bc[2].AsStr() == .Some("0"), "bucket 2")
+									t.Assert(bc[3].AsStr() == .Some("1"), "bucket 3")
+								}
+								.None => t.Fail("bucketCounts not array")
+							}
+							.None => t.Fail("missing bucketCounts")
+						}
+					}
+					.None => t.Fail("histogram dataPoints not array")
+				}
+				.None => t.Fail("missing histogram dataPoints")
+			}
+		}
+		.None => t.Fail("missing histogram")
+	}
 }

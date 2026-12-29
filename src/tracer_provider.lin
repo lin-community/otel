@@ -14,7 +14,7 @@ struct TracerProviderInner {
 
 /// Configures tracing resources, sampling, span buffering, and batch flushing.
 pub struct TracerProvider {
-	mu: Mutex[TracerProviderInner]
+	mu: OtelMutex[TracerProviderInner]
 }
 
 def TracerProvider {
@@ -22,7 +22,7 @@ def TracerProvider {
 	pub fun New(resource: Resource) -> TracerProvider {
 		let empty: List[SpanData] = []
 		TracerProvider{
-			mu: Mutex[TracerProviderInner].New(TracerProviderInner{
+			mu: OtelMutex[TracerProviderInner].New(TracerProviderInner{
 				resource: resource
 				sampler: Sampler.AlwaysOn
 				pending: empty

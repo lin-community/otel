@@ -18,7 +18,7 @@ struct SpanInner {
 
 /// Active or completed OpenTelemetry span. All mutating methods are concurrency-safe and become no-ops after `End()`.
 pub struct Span {
-	mu: Mutex[SpanInner]
+	mu: OtelMutex[SpanInner]
 	provider: TracerProvider
 }
 
@@ -279,7 +279,9 @@ def Tracer {
 
 		let sampler = self.provider.Sampler()
 		let sampled = sampler.ShouldSample(parentCtx, traceId)
-		let flags = if sampled {
+		let flags = if parentCtx.IsValid() {
+			parentCtx.traceFlags.WithSampled(sampled)
+		} else if sampled {
 			TraceFlags.Sampled()
 		} else {
 			TraceFlags.None()
@@ -330,6 +332,6 @@ def Tracer {
 			scope: self.scope
 			ended: false
 		}
-		Span{ mu: Mutex[SpanInner].New(inner); provider: self.provider }
+		Span{ mu: OtelMutex[SpanInner].New(inner); provider: self.provider }
 	}
 }

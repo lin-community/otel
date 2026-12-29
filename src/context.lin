@@ -1,6 +1,7 @@
 //! W3C Trace Context Level 1 identifiers (`TraceId`, `SpanId`, `TraceFlags`),
 //! hex/bytes helpers, and CSPRNG fallback accounting.
 
+import core.atomic
 import std.rand
 import std.strings
 
@@ -9,6 +10,9 @@ pub const TRACE_FLAG_NONE: U8 = 0x00
 
 /// Trace flag bit indicating the caller may have recorded trace data (`0x01`).
 pub const TRACE_FLAG_SAMPLED: U8 = 0x01
+
+/// W3C Trace Context Level 2 trace flag bit indicating the `trace-id` was randomly generated (`0x02`).
+pub const TRACE_FLAG_RANDOM: U8 = 0x02
 
 fun LowerHexVal(b: U8) -> I64 {
 	if b >= b'0' && b <= b'9' {
@@ -120,7 +124,7 @@ pub fun SecureRandomBytesWith(count: I64, provider: () -> List[U8] ! String) -> 
 		}
 		.Err(_) => {}
 	}
-	gRandomFallbackCount.Set(gRandomFallbackCount.Get() + 1)
+	_ = gRandomFallbackCount.FetchAdd(1)
 	var rng = rand.Rng.New()
 	let out: List[U8] = List[U8].WithCapacity(if count > 0 { count } else { 0 })
 	var i = 0
@@ -133,12 +137,12 @@ pub fun SecureRandomBytesWith(count: I64, provider: () -> List[U8] ! String) -> 
 
 /// Returns the number of times `SecureRandomBytes` fell back to a non-CSPRNG generator.
 pub fun RandomFallbackCount() -> I64 {
-	gRandomFallbackCount.Get()
+	gRandomFallbackCount.Load()
 }
 
 /// Resets the fallback counter returned by `RandomFallbackCount()`.
 pub fun ResetRandomFallbackCount() {
-	gRandomFallbackCount.Set(0)
+	gRandomFallbackCount.Store(0)
 }
 
 fun SecureRandomBytes(count: I64) -> List[U8] {
@@ -426,13 +430,29 @@ def TraceFlags {
 		(self.bits & TRACE_FLAG_SAMPLED) != 0 as U8
 	}
 
-	/// Returns a copy of `TraceFlags` with the sampled bit updated.
+	/// Returns `true` if the W3C Trace Context Level 2 random-trace-id bit (`0x02`) is set.
+
+	pub fun IsRandom(self) -> Bool {
+		(self.bits & TRACE_FLAG_RANDOM) != 0 as U8
+	}
+
+	/// Returns a copy of `TraceFlags` with the sampled bit updated (preserving all other bits).
 
 	pub fun WithSampled(self, sampled: Bool) -> TraceFlags {
 		if sampled {
 			TraceFlags{ bits: self.bits | TRACE_FLAG_SAMPLED }
 		} else {
 			TraceFlags{ bits: self.bits & ((0xFF as U8) ^ TRACE_FLAG_SAMPLED) }
+		}
+	}
+
+	/// Returns a copy of `TraceFlags` with the W3C Level 2 random-trace-id bit updated (preserving all other bits).
+
+	pub fun WithRandom(self, random: Bool) -> TraceFlags {
+		if random {
+			TraceFlags{ bits: self.bits | TRACE_FLAG_RANDOM }
+		} else {
+			TraceFlags{ bits: self.bits & ((0xFF as U8) ^ TRACE_FLAG_RANDOM) }
 		}
 	}
 
@@ -457,4 +477,4 @@ def TraceFlags: Eq, ToString {
 	}
 }
 
-let gRandomFallbackCount: Mutex[I64] = Mutex.New(0)
+let gRandomFallbackCount: atomic.I64 = atomic.I64.New(0)

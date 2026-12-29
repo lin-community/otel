@@ -1,0 +1,181 @@
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_THREADS)
+
+import std.testing
+
+@Test
+fun TestConcurrentSharedSpanAndMeterMutations(t: ^testing.Test) {
+	let tp = TracerProvider.New(Resource.New("conc-svc"))
+	let tr = tp.Tracer("conc")
+	let mp = MeterProvider.NewWithStartTime(Resource.New("conc-svc"), 1710000000000000000)
+	let meter = mp.Meter("conc")
+	let counter = meter.Counter("conc.counter", "Concurrent", "1")
+	let sharedSpan = tr.StartSpan("concurrent-span")
+	let tasks: List[Task[I64]] = []
+	var ti: I64 = 0
+	for ti < 4 {
+		tasks.Push(spawn {
+			var k: I64 = 0
+			for k < 100 {
+				counter.Add(1.0, [Attribute.Str("worker", "w")])
+				sharedSpan.SetAttribute(Attribute.Int("count", k))
+				sharedSpan.AddEvent("tick", [Attribute.Int("k", k)])
+				k += 1
+			}
+			1
+		})
+		ti += 1
+	}
+	var joined: I64 = 0
+	var ji: I64 = 0
+	for ji < tasks.Len() {
+		joined += tasks[ji].Join()
+		ji += 1
+	}
+	t.Equal(joined, 4)
+	t.Assert(ApproxEq(counter.Get([Attribute.Str("worker", "w")]), 400.0, 1e-6), "concurrent counter == 400")
+	sharedSpan.End()
+	let snap = sharedSpan.Snapshot()
+	t.Equal(snap.events.Len(), 400)
+}
+
+@Test
+fun TestEightCoroutineOtelSdkRaceStress(t: ^testing.Test) {
+	let res = Resource.New("otel-race-svc").WithServiceVersion("0.2.2")
+	// 1. Bounded queue TracerProvider + concurrent spans + DrainBatch + RequeueBatch + overflow tracking
+	let tp = TracerProvider.New(res).WithMaxBatchSize(32).WithMaxQueueSize(200)
+	let tracer = tp.TracerWithVersion("otel.race.tracer", "0.2.2")
+	let mem = MemorySpanExporter.New()
+	let tpMem = TracerProvider.New(res).WithMemoryExporter(mem)
+	let memTracer = tpMem.Tracer("otel.race.mem")
+
+	// 2. Concurrent MeterProvider + all 4 instruments
+	let mp = MeterProvider.NewWithStartTime(res, 1710000000000000000)
+	let meter = mp.MeterWithVersion("otel.race.meter", "0.2.2")
+	let counter = meter.Counter("race.ops", "Concurrent ops", "1")
+	let updown = meter.UpDownCounter("race.inflight", "Concurrent inflight", "1")
+	let gauge = meter.Gauge("race.level", "Concurrent gauge", "1")
+	let hist = meter.HistogramWithBounds("race.latency", "Concurrent latency", "ms", [10.0, 50.0, 100.0])
+
+	let sharedSpan = memTracer.StartSpan("race-shared-span")
+
+	let workers: I64 = 8
+	let iters: I64 = 150
+	let tasks: List[Task[I64]] = []
+	var w: I64 = 0
+	for w < workers {
+		let wid = w
+		tasks.Push(spawn {
+			let attrs = [Attribute.Str("pool", "shared")]
+			var i: I64 = 0
+			for i < iters {
+				// Record spans into bounded queue (causing overflow & drops)
+				let sp = tracer.StartSpan("q-op")
+				sp.SetAttribute(Attribute.Int("worker", wid))
+				sp.End()
+
+				// Record spans into MemorySpanExporter
+				let msp = memTracer.StartSpan("mem-op")
+				msp.SetStatus(SpanStatus.Ok)
+				msp.End()
+
+				// Mutate shared active span concurrently
+				sharedSpan.SetAttribute(Attribute.Int("last_worker", wid))
+				sharedSpan.AddEvent("step", [Attribute.Int("i", i)])
+
+				// Mutate all 4 metric instruments concurrently
+				counter.Inc(attrs)
+				updown.Add(2.0, attrs)
+				updown.Add(-2.0, attrs)
+				gauge.Set((wid * 100 + i) as F64, [Attribute.Int("worker", wid)])
+				hist.Record(25.0, attrs)
+
+				// Periodically drain/requeue & collect metrics under write contention
+				if i % 40 == 0 {
+					let drained = tp.DrainBatch(8)
+					if drained.Len() > 0 && wid % 2 == 0 {
+						tp.RequeueBatch(drained)
+					}
+					_ = mp.CollectMetricsAt(1710000000000000000 + i)
+				}
+				i += 1
+			}
+			1
+		})
+
+		w += 1
+	}
+
+	var done: I64 = 0
+	var ti: I64 = 0
+	for ti < tasks.Len() {
+		done += tasks[ti].Join()
+		ti += 1
+	}
+	t.Equal(done, workers)
+
+	sharedSpan.End()
+
+	let totalOps = workers * iters
+	// MemorySpanExporter received all worker spans + the shared span
+	t.Equal(mem.Len(), totalOps + 1)
+	t.Equal(sharedSpan.Snapshot().events.Len(), totalOps)
+
+	// Bounded queue never exceeded maxQueueSize
+	t.Assert(tp.PendingCount() <= 200, "pending must respect maxQueueSize")
+	t.Assert(tp.PendingCount() + tp.DroppedCount() > 0, "queue accounted for spans")
+
+	// Exact metric sums across 8 coroutines
+	let sharedAttrs = [Attribute.Str("pool", "shared")]
+	t.Assert(ApproxEq(counter.Get(sharedAttrs), totalOps as F64, 1e-6), "8-worker counter exact")
+	t.Assert(ApproxEq(updown.Get(sharedAttrs), 0.0, 1e-6), "8-worker balanced updown == 0")
+
+	let rm = mp.CollectMetricsAt(1710000099000000000)
+	t.Equal(rm.scopeMetrics.Len(), 1)
+	var foundHist = false
+	var mi = 0
+	for mi < rm.scopeMetrics[0].metrics.Len() {
+		let m = rm.scopeMetrics[0].metrics[mi]
+		if m.name == "race.latency" {
+			match m.data {
+				.Histogram(pts) => {
+					foundHist = true
+					t.Equal(pts.Len(), 1)
+					t.Equal(pts[0].count, totalOps)
+					t.Assert(ApproxEq(pts[0].sum, totalOps as F64 * 25.0, 1e-6), "8-worker hist sum exact")
+					t.Equal(pts[0].bucketCounts[0], 0)
+					t.Equal(pts[0].bucketCounts[1], totalOps)
+					t.Equal(pts[0].bucketCounts[2], 0)
+					t.Equal(pts[0].bucketCounts[3], 0)
+				}
+				_ => t.Fail("expected histogram")
+			}
+		}
+		mi += 1
+	}
+	t.Assert(foundHist, "race.latency histogram collected")
+
+	// Atomic fallback counter stress across 8 coroutines
+	ResetRandomFallbackCount()
+	let fbTasks: List[Task[I64]] = []
+	var fw: I64 = 0
+	for fw < 8 {
+		fbTasks.Push(spawn {
+			var k: I64 = 0
+			for k < 25 {
+				_ = SecureRandomBytesWith(4, => .Err("forced fallback"))
+				k += 1
+			}
+			1
+		})
+		fw += 1
+	}
+	var fbDone: I64 = 0
+	var fi: I64 = 0
+	for fi < fbTasks.Len() {
+		fbDone += fbTasks[fi].Join()
+		fi += 1
+	}
+	t.Equal(fbDone, 8)
+	t.Equal(RandomFallbackCount(), 200)
+	ResetRandomFallbackCount()
+}
