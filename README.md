@@ -1,10 +1,12 @@
 # otel
 
-Pure-Lin OpenTelemetry SDK (W3C Trace Context, Tracing, Metrics) and OTLP/HTTP JSON v1.3 exporter for the [Lin](https://github.com/linlang-dev/lin) programming language.
+English | [简体中文](README.zh-CN.md)
+
+Pure-Lin OpenTelemetry SDK (W3C Trace Context, Tracing, Metrics) and OTLP/HTTP JSON v1.3 exporter for the [Lin](https://github.com/linlang-dev/lin) programming language. Requires Lin `>=0.22.0`.
 
 ## Features
 
-- **100% Pure Lin (`[pure]`)**: No `std.ffi`, `@Extern`, or `@Link` anywhere in the package (only the pure-Lin `lin-community/tls >=0.3.6` dependency for HTTPS). Core W3C Trace Context, Tracing SDK, Metrics SDK, structured `OtelError`/`OtelErrorKind`, and OTLP/HTTP JSON v1.3 encoders are target-independent.
+- **100% Pure Lin (`[pure]`)**: No `std.ffi`, `@Extern`, or `@Link` anywhere in the package (only the pure-Lin `lin-community/tls >=0.5.0` dependency for HTTPS). Core W3C Trace Context, Tracing SDK, Metrics SDK, structured `OtelError`/`OtelErrorKind`, and OTLP/HTTP JSON v1.3 encoders are target-independent. In `0.2.1`, deprecated `std` APIs were migrated and trace export uses stack-buffer hex formatting, bulk JSON string runs, and resource/scope group reuse.
 - **Structured Errors (`OtelError` / `OtelErrorKind`)**: Core fallible APIs (`TraceId.From*`, `SpanId.From*`, `TraceState.Parse`/`Set`, `ParseTraceparent`, `OtlpValidateHeader`, `TracerProvider.FlushWith`) return structured `OtelError` (`InvalidInput`, `InvalidConfig`, `Parse`, `LimitExceeded`, `Internal`) implementing `Eq` and `ToString`.
 - **W3C Trace Context Level 1 (`traceparent` & `tracestate`)**:
   - `TraceId` (16-byte / 32-char lowercase hex, rejects all-zero, CSPRNG via `std.rand`)
@@ -35,8 +37,10 @@ Pure-Lin OpenTelemetry SDK (W3C Trace Context, Tracing, Metrics) and OTLP/HTTP J
 
 ```toml
 [dependencies]
-"lin-community/otel" = "0.2.0"
+"lin-community/otel" = "0.2.1"
 ```
+
+Requires Lin `>=0.22.0`. Dependency: `lin-community/tls >=0.5.0`.
 
 ```bash
 lin fetch

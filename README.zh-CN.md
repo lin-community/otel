@@ -2,11 +2,11 @@
 
 [English](README.md) | **简体中文**
 
-面向 [Lin](https://github.com/linlang-dev/lin) 编程语言的纯 Lin OpenTelemetry SDK（W3C Trace Context、Tracing、Metrics）与 OTLP/HTTP JSON 导出器。
+面向 [Lin](https://github.com/linlang-dev/lin) 编程语言的纯 Lin OpenTelemetry SDK（W3C Trace Context、Tracing、Metrics）与 OTLP/HTTP JSON 导出器。要求 Lin `>=0.22.0`。
 
 ## 功能特性
 
-- **100% 纯 Lin（`[pure]`）**：包内无 `std.ffi`、`@Extern` 或 `@Link`（仅依赖纯 Lin 的 `lin-community/tls >=0.3.6` 提供 HTTPS 支持）。核心 W3C Trace Context、Tracing SDK、Metrics SDK、结构化 `OtelError`/`OtelErrorKind` 以及 OTLP/HTTP JSON 编码器均与目标平台无关。
+- **100% 纯 Lin（`[pure]`）**：包内无 `std.ffi`、`@Extern` 或 `@Link`（仅依赖纯 Lin 的 `lin-community/tls >=0.5.0` 提供 HTTPS 支持）。核心 W3C Trace Context、Tracing SDK、Metrics SDK、结构化 `OtelError`/`OtelErrorKind` 以及 OTLP/HTTP JSON 编码器均与目标平台无关。`0.2.1` 已迁移弃用 `std` API，并在链路导出中采用栈缓冲十六进制格式化、批量 JSON 字符串分段写入与 resource/scope 分组复用。
 - **结构化错误（`OtelError` / `OtelErrorKind`）**：核心可失败 API（`TraceId.From*`、`SpanId.From*`、`TraceState.Parse`/`Set`、`ParseTraceparent`、`OtlpValidateHeader`、`TracerProvider.FlushWith`）统一返回结构化 `OtelError`（`InvalidInput`、`InvalidConfig`、`Parse`、`LimitExceeded`、`Internal`），实现 `Eq` 与 `ToString`。
 - **W3C Trace Context Level 1（`traceparent` 与 `tracestate`）**：
   - `TraceId`（16 字节 / 32 位小写十六进制，拒绝全零，通过 `std.rand` 使用 CSPRNG 生成）
@@ -35,12 +35,12 @@
 
 ## 安装
 
-请通过 `lin add lin-community/otel` 添加至 `lin.toml`：
-
 ```toml
 [dependencies]
-"lin-community/otel" = "*"
+"lin-community/otel" = "0.2.1"
 ```
+
+要求 Lin `>=0.22.0`。依赖：`lin-community/tls >=0.5.0`。
 
 ```bash
 lin fetch
