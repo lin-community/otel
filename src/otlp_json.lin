@@ -1,7 +1,4 @@
-//! OTLP/HTTP JSON v1.3 Protobuf-JSON encoder for traces (`/v1/traces`) and metrics (`/v1/metrics`),
-//! plus response `partialSuccess` decoding.
-
-import std.json
+//! OTLP/HTTP JSON v1.3 Protobuf-JSON encoder for traces (`/v1/traces`) and shared JSON primitives.
 
 const OTLP_AGGREGATION_TEMPORALITY_CUMULATIVE: I64 = 2
 
@@ -11,6 +8,7 @@ fun JsonHexLower(n: I64) -> U8 {
 }
 
 @NoGC
+@Inline
 fun JsonFirstEscapeIndex(bytes: Slice[U8]) -> I64 {
 	let n = bytes.Len()
 	var i: I64 = 0
@@ -24,16 +22,9 @@ fun JsonFirstEscapeIndex(bytes: Slice[U8]) -> I64 {
 	-1
 }
 
-fun AppendJsonStr(sb: StringBuilder, s: String) {
-	let bytes = s.Bytes()
+@Cold
+fun AppendJsonStrEscaped(sb: StringBuilder, bytes: Slice[U8], firstEsc: I64) {
 	let n = bytes.Len()
-	let firstEsc = JsonFirstEscapeIndex(bytes)
-	if firstEsc < 0 {
-		sb.AppendByte(b'"')
-		sb.AppendSlice(bytes)
-		sb.AppendByte(b'"')
-		return
-	}
 	sb.AppendByte(b'"')
 	var segStart: I64 = 0
 	var i: I64 = firstEsc
@@ -76,6 +67,19 @@ fun AppendJsonStr(sb: StringBuilder, s: String) {
 		sb.AppendSlice(bytes[segStart..n])
 	}
 	sb.AppendByte(b'"')
+}
+
+@Inline
+fun AppendJsonStr(sb: StringBuilder, s: String) {
+	let bytes = s.Bytes()
+	let firstEsc = JsonFirstEscapeIndex(bytes)
+	if firstEsc < 0 {
+		sb.AppendByte(b'"')
+		sb.AppendSlice(bytes)
+		sb.AppendByte(b'"')
+		return
+	}
+	AppendJsonStrEscaped(sb, bytes, firstEsc)
 }
 
 fun AppendJsonF64(sb: StringBuilder, v: F64) {
@@ -139,6 +143,7 @@ fun FormatQuotedI64ToSlice(buf: Slice[U8], v: I64) -> I64 {
 	pos
 }
 
+@Inline
 fun AppendJsonInt64String(sb: StringBuilder, v: I64) {
 	let buf = Array[U8, 24].Zero()
 	let start = FormatQuotedI64ToSlice(buf.AsSlice(), v)
@@ -563,469 +568,4 @@ pub fun EncodeTracesJson(spans: List[SpanData]) -> String {
 	let sb = StringBuilder.WithCapacity(cap)
 	EncodeTracesJsonToBuilder(spans, sb)
 	sb.Build()
-}
-
-// ============================================================================
-// Metrics OTLP/HTTP JSON v1.3 Encoding
-// ============================================================================
-
-fun AppendOtlpNumberDataPoint(sb: StringBuilder, pt: NumberDataPoint) {
-	sb.AppendByte(b'{')
-	if pt.attributes.Len() > 0 {
-		sb.Append(#""attributes":"#)
-		AppendOtlpAttributes(sb, pt.attributes)
-		sb.Append(#","startTimeUnixNano":"#)
-	} else {
-		sb.Append(#""startTimeUnixNano":"#)
-	}
-	AppendJsonInt64String(sb, pt.startTimeUnixNanos)
-	sb.Append(#","timeUnixNano":"#)
-	AppendJsonInt64String(sb, pt.timeUnixNanos)
-	sb.Append(#","asDouble":"#)
-	AppendJsonF64(sb, pt.value)
-	sb.AppendByte(b'}')
-}
-
-fun AppendOtlpHistogramDataPoint(sb: StringBuilder, pt: HistogramDataPoint) {
-	sb.AppendByte(b'{')
-	if pt.attributes.Len() > 0 {
-		sb.Append(#""attributes":"#)
-		AppendOtlpAttributes(sb, pt.attributes)
-		sb.Append(#","startTimeUnixNano":"#)
-	} else {
-		sb.Append(#""startTimeUnixNano":"#)
-	}
-	AppendJsonInt64String(sb, pt.startTimeUnixNanos)
-	sb.Append(#","timeUnixNano":"#)
-	AppendJsonInt64String(sb, pt.timeUnixNanos)
-	sb.Append(#","count":"#)
-	AppendJsonInt64String(sb, pt.count)
-	sb.Append(#","sum":"#)
-	AppendJsonF64(sb, pt.sum)
-	sb.Append(#","bucketCounts":["#)
-	var bi = 0
-	for bi < pt.bucketCounts.Len() {
-		if bi > 0 {
-			sb.AppendByte(b',')
-		}
-		AppendJsonInt64String(sb, pt.bucketCounts[bi])
-		bi += 1
-	}
-	sb.Append(#"],"explicitBounds":["#)
-	var ei = 0
-	for ei < pt.explicitBounds.Len() {
-		if ei > 0 {
-			sb.AppendByte(b',')
-		}
-		AppendJsonF64(sb, pt.explicitBounds[ei])
-		ei += 1
-	}
-	sb.AppendByte(b']')
-	if pt.hasMinMax {
-		sb.Append(#","min":"#)
-		AppendJsonF64(sb, pt.min)
-		sb.Append(#","max":"#)
-		AppendJsonF64(sb, pt.max)
-	}
-	sb.AppendByte(b'}')
-}
-
-fun AppendOtlpMetric(sb: StringBuilder, m: Metric) {
-	sb.Append(#"{"name":"#)
-	AppendJsonStr(sb, m.name)
-	if m.description.Len() > 0 {
-		sb.Append(#","description":"#)
-		AppendJsonStr(sb, m.description)
-	}
-	if m.unit.Len() > 0 {
-		sb.Append(#","unit":"#)
-		AppendJsonStr(sb, m.unit)
-	}
-	match m.data {
-		.Sum(sd) => {
-			sb.Append(#","sum":{"dataPoints":["#)
-			var i = 0
-			for i < sd.dataPoints.Len() {
-				if i > 0 {
-					sb.AppendByte(b',')
-				}
-				AppendOtlpNumberDataPoint(sb, sd.dataPoints[i])
-				i += 1
-			}
-			sb.Append(#"],"aggregationTemporality":"#)
-			sb.AppendI64(OTLP_AGGREGATION_TEMPORALITY_CUMULATIVE)
-			sb.Append(if sd.isMonotonic {
-				#","isMonotonic":true}"#
-			} else {
-				#","isMonotonic":false}"#
-			})
-		}
-		.Gauge(pts) => {
-			sb.Append(#","gauge":{"dataPoints":["#)
-			var i = 0
-			for i < pts.Len() {
-				if i > 0 {
-					sb.AppendByte(b',')
-				}
-				AppendOtlpNumberDataPoint(sb, pts[i])
-				i += 1
-			}
-			sb.Append("]}")
-		}
-		.Histogram(pts) => {
-			sb.Append(#","histogram":{"dataPoints":["#)
-			var i = 0
-			for i < pts.Len() {
-				if i > 0 {
-					sb.AppendByte(b',')
-				}
-				AppendOtlpHistogramDataPoint(sb, pts[i])
-				i += 1
-			}
-			sb.Append(#"],"aggregationTemporality":"#)
-			sb.AppendI64(OTLP_AGGREGATION_TEMPORALITY_CUMULATIVE)
-			sb.AppendByte(b'}')
-		}
-	}
-	sb.AppendByte(b'}')
-}
-
-fun AppendOtlpResourceMetrics(sb: StringBuilder, rm: ResourceMetrics) {
-	sb.Append(#"{"resource":"#)
-	AppendOtlpResource(sb, rm.resource)
-	sb.Append(#","scopeMetrics":["#)
-	var si = 0
-	for si < rm.scopeMetrics.Len() {
-		if si > 0 {
-			sb.AppendByte(b',')
-		}
-		let sm = rm.scopeMetrics[si]
-		sb.Append(#"{"scope":"#)
-		AppendOtlpScope(sb, sm.scope)
-		sb.Append(#","metrics":["#)
-		var mi = 0
-		for mi < sm.metrics.Len() {
-			if mi > 0 {
-				sb.AppendByte(b',')
-			}
-			AppendOtlpMetric(sb, sm.metrics[mi])
-			mi += 1
-		}
-		sb.Append("]}")
-		si += 1
-	}
-	sb.Append("]}")
-}
-
-/// Appends an OTLP/HTTP JSON v1.3 `ExportMetricsServiceRequest` payload for `rm` into `sb`
-/// without clearing `sb` first.
-pub fun EncodeMetricsJsonToBuilder(rm: ResourceMetrics, sb: StringBuilder) {
-	sb.Append(#"{"resourceMetrics":["#)
-	AppendOtlpResourceMetrics(sb, rm)
-	sb.Append("]}")
-}
-
-/// Appends an OTLP/HTTP JSON v1.3 `ExportMetricsServiceRequest` payload for `rms` into `sb`
-/// without clearing `sb` first.
-pub fun EncodeResourceMetricsListJsonToBuilder(rms: List[ResourceMetrics], sb: StringBuilder) {
-	sb.Append(#"{"resourceMetrics":["#)
-	var i = 0
-	for i < rms.Len() {
-		if i > 0 {
-			sb.AppendByte(b',')
-		}
-		AppendOtlpResourceMetrics(sb, rms[i])
-		i += 1
-	}
-	sb.Append("]}")
-}
-
-/// Encodes a single `ResourceMetrics` snapshot into an OTLP/HTTP JSON v1.3
-/// `ExportMetricsServiceRequest` payload (`{"resourceMetrics":[...]}`).
-pub fun EncodeMetricsJson(rm: ResourceMetrics) -> String {
-	let sb = StringBuilder.WithCapacity(1024)
-	EncodeMetricsJsonToBuilder(rm, sb)
-	sb.Build()
-}
-
-/// Encodes multiple `ResourceMetrics` batches into an OTLP/HTTP JSON v1.3
-/// `ExportMetricsServiceRequest` payload.
-pub fun EncodeResourceMetricsListJson(rms: List[ResourceMetrics]) -> String {
-	let cap = if rms.Len() > 0 { rms.Len() * 1024 } else { 32 }
-	let sb = StringBuilder.WithCapacity(cap)
-	EncodeResourceMetricsListJsonToBuilder(rms, sb)
-	sb.Build()
-}
-
-// ============================================================================
-// OTLP Response (`partialSuccess` / error) Decoding with fast-path + std.json
-// ============================================================================
-
-struct OtlpPartialInfo {
-	hasPartial: Bool
-	rejectedCount: I64
-	errorMessage: String
-}
-
-/// Coerces an OTLP JSON numeric string or integer value into `I64`.
-fun OtlpJsonAsI64(v: json.Value) -> ?I64 {
-	match v {
-		.Int(n) => .Some(n)
-		.Str(s) => I64.Parse(s)
-		_ => .None
-	}
-}
-
-@NoGC
-fun JsonSkipWs(bytes: Slice[U8], pos: I64) -> I64 {
-	var p = pos
-	let n = bytes.Len()
-	for p < n {
-		let b = bytes[p]
-		if b == b' ' || b == b'\t' || b == b'\r' || b == b'\n' {
-			p += 1
-		} else {
-			break
-		}
-	}
-	p
-}
-
-@NoGC
-fun JsonSliceEq(bytes: Slice[U8], start: I64, end: I64, target: Slice[U8]) -> Bool {
-	let len = end - start
-	if len != target.Len() {
-		return false
-	}
-	var i: I64 = 0
-	for i < len {
-		if bytes[start + i] != target[i] {
-			return false
-		}
-		i += 1
-	}
-	true
-}
-
-/// Scans a simple unescaped ASCII JSON string starting at `bytes[pos] == '"'`.
-/// Returns the index of the closing `"`, or `-1` if escapes/control/non-ASCII bytes are seen
-/// (signaling caller to fall back to full `std.json`).
-@NoGC
-fun JsonScanPlainAsciiString(bytes: Slice[U8], pos: I64) -> I64 {
-	let n = bytes.Len()
-	if pos >= n || bytes[pos] != b'"' {
-		return -1
-	}
-	var p = pos + 1
-	for p < n {
-		let b = bytes[p]
-		if b == b'"' {
-			return p
-		}
-		if b == b'\\' || b < 0x20u8 || b >= 0x80u8 {
-			return -1
-		}
-		p += 1
-	}
-	-1
-}
-
-@NoGC
-fun JsonParseNonNegI64Slice(bytes: Slice[U8], start: I64, end: I64) -> I64 {
-	if end <= start {
-		return -1
-	}
-	if end - start > 1 && bytes[start] == b'0' {
-		return -1
-	}
-	var acc: I64 = 0
-	var i = start
-	for i < end {
-		let b = bytes[i]
-		if b < b'0' || b > b'9' {
-			return -1
-		}
-		let d = (b - b'0') as I64
-		if acc > (9223372036854775807 - d) / 10 {
-			return -1
-		}
-		acc = acc * 10 + d
-		i += 1
-	}
-	acc
-}
-
-/// Fast zero-DOM parser for clean single-key `{"partialSuccess":{...}}` and `{}` OTLP responses.
-/// Returns `.None` to defer any escaped, non-ASCII, nested, or malformed payload to `std.json`.
-fun TryFastParseOtlpPartialSuccess(body: String, countField: String) -> ?OtlpPartialInfo {
-	let bytes = body.Bytes()
-	let n = bytes.Len()
-	var p = JsonSkipWs(bytes, 0)
-	if p >= n || bytes[p] != b'{' {
-		return .None
-	}
-	p = JsonSkipWs(bytes, p + 1)
-	if p >= n {
-		return .None
-	}
-	// Common 99.9% empty object `{}`
-	if bytes[p] == b'}' {
-		p = JsonSkipWs(bytes, p + 1)
-		if p == n {
-			return .Some(OtlpPartialInfo{ hasPartial: false; rejectedCount: 0; errorMessage: "" })
-		}
-		return .None
-	}
-	let keyEnd = JsonScanPlainAsciiString(bytes, p)
-	if keyEnd < 0 || !JsonSliceEq(bytes, p + 1, keyEnd, b"partialSuccess") {
-		return .None
-	}
-	p = JsonSkipWs(bytes, keyEnd + 1)
-	if p >= n || bytes[p] != b':' {
-		return .None
-	}
-	p = JsonSkipWs(bytes, p + 1)
-	if p >= n || bytes[p] != b'{' {
-		return .None
-	}
-	p = JsonSkipWs(bytes, p + 1)
-	if p >= n {
-		return .None
-	}
-
-	let countBytes = countField.Bytes()
-	var rejected: I64 = 0
-	var msgStart: I64 = -1
-	var msgEnd: I64 = -1
-
-	if bytes[p] != b'}' {
-		for {
-			let fkEnd = JsonScanPlainAsciiString(bytes, p)
-			if fkEnd < 0 {
-				return .None
-			}
-			let fkStart = p + 1
-			p = JsonSkipWs(bytes, fkEnd + 1)
-			if p >= n || bytes[p] != b':' {
-				return .None
-			}
-			p = JsonSkipWs(bytes, p + 1)
-			if p >= n {
-				return .None
-			}
-			if JsonSliceEq(bytes, fkStart, fkEnd, countBytes) {
-				if bytes[p] == b'"' {
-					let vEnd = JsonScanPlainAsciiString(bytes, p)
-					if vEnd < 0 {
-						return .None
-					}
-					let parsed = JsonParseNonNegI64Slice(bytes, p + 1, vEnd)
-					if parsed < 0 {
-						return .None
-					}
-					rejected = parsed
-					p = vEnd + 1
-				} else if bytes[p] >= b'0' && bytes[p] <= b'9' {
-					let vStart = p
-					for p < n && bytes[p] >= b'0' && bytes[p] <= b'9' {
-						p += 1
-					}
-					if p < n && (bytes[p] == b'.' || bytes[p] == b'e' || bytes[p] == b'E') {
-						return .None
-					}
-					let parsed = JsonParseNonNegI64Slice(bytes, vStart, p)
-					if parsed < 0 {
-						return .None
-					}
-					rejected = parsed
-				} else {
-					return .None
-				}
-			} else if JsonSliceEq(bytes, fkStart, fkEnd, b"errorMessage") {
-				if bytes[p] != b'"' {
-					return .None
-				}
-				let vEnd = JsonScanPlainAsciiString(bytes, p)
-				if vEnd < 0 {
-					return .None
-				}
-				msgStart = p + 1
-				msgEnd = vEnd
-				p = vEnd + 1
-			} else {
-				return .None
-			}
-			p = JsonSkipWs(bytes, p)
-			if p >= n {
-				return .None
-			}
-			if bytes[p] == b',' {
-				p = JsonSkipWs(bytes, p + 1)
-				if p >= n {
-					return .None
-				}
-			} else if bytes[p] == b'}' {
-				break
-			} else {
-				return .None
-			}
-		}
-	}
-	// Close inner `partialSuccess` object
-	p = JsonSkipWs(bytes, p + 1)
-	if p >= n || bytes[p] != b'}' {
-		return .None
-	}
-	// Close root object and ensure no trailing tokens
-	p = JsonSkipWs(bytes, p + 1)
-	if p != n {
-		return .None
-	}
-	let msg = if msgStart >= 0 && msgEnd > msgStart {
-		body[msgStart..msgEnd]
-	} else {
-		""
-	}
-	let hasPartial = rejected > 0 || msg.Len() > 0
-	.Some(OtlpPartialInfo{ hasPartial: hasPartial; rejectedCount: rejected; errorMessage: msg })
-}
-
-fun ParseOtlpPartialSuccess(body: String, countField: String) -> OtlpPartialInfo ! String {
-	let bytes = body.Bytes()
-	var start: I64 = 0
-	var end: I64 = bytes.Len()
-	for start < end && (bytes[start] == b' ' || bytes[start] == b'\t') {
-		start += 1
-	}
-	for end > start && (bytes[end - 1] == b' ' || bytes[end - 1] == b'\t') {
-		end -= 1
-	}
-	if start >= end {
-		return .Ok(OtlpPartialInfo{ hasPartial: false; rejectedCount: 0; errorMessage: "" })
-	}
-	if let .Some(fast) = TryFastParseOtlpPartialSuccess(body, countField) {
-		return .Ok(fast)
-	}
-	let root = match json.Value.Parse(body) {
-		.Ok(v) => v
-		.Err(e) => return .Err(e.ToString())
-	}
-	let ps = match root.Get("partialSuccess") {
-		.Some(v) => v
-		.None => return .Ok(OtlpPartialInfo{ hasPartial: false; rejectedCount: 0; errorMessage: "" })
-	}
-	var rejected: I64 = 0
-	if let .Some(rv) = ps.Get(countField) {
-		if let .Some(n) = OtlpJsonAsI64(rv) {
-			rejected = n
-		}
-	}
-	var msg = ""
-	if let .Some(mv) = ps.Get("errorMessage") {
-		if let .Some(s) = mv.AsStr() {
-			msg = s
-		}
-	}
-	let hasPartial = rejected > 0 || msg.Len() > 0
-	.Ok(OtlpPartialInfo{ hasPartial: hasPartial; rejectedCount: rejected; errorMessage: msg })
 }

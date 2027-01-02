@@ -54,6 +54,7 @@ pub struct OtelError {
 
 def OtelError {
 	/// Constructs a new `OtelError` with the given kind and diagnostic message.
+	@Cold
 	pub fun New(kind: OtelErrorKind, message: String) -> OtelError {
 		OtelError{ kind: kind; message: message }
 	}

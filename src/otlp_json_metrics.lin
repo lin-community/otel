@@ -1,0 +1,189 @@
+//! OTLP/HTTP JSON v1.3 Protobuf-JSON encoder for metrics (`/v1/metrics`).
+
+fun AppendOtlpNumberDataPoint(sb: StringBuilder, pt: NumberDataPoint) {
+	sb.AppendByte(b'{')
+	if pt.attributes.Len() > 0 {
+		sb.Append(#""attributes":"#)
+		AppendOtlpAttributes(sb, pt.attributes)
+		sb.Append(#","startTimeUnixNano":"#)
+	} else {
+		sb.Append(#""startTimeUnixNano":"#)
+	}
+	AppendJsonInt64String(sb, pt.startTimeUnixNanos)
+	sb.Append(#","timeUnixNano":"#)
+	AppendJsonInt64String(sb, pt.timeUnixNanos)
+	sb.Append(#","asDouble":"#)
+	AppendJsonF64(sb, pt.value)
+	sb.AppendByte(b'}')
+}
+
+fun AppendOtlpHistogramDataPoint(sb: StringBuilder, pt: HistogramDataPoint) {
+	sb.AppendByte(b'{')
+	if pt.attributes.Len() > 0 {
+		sb.Append(#""attributes":"#)
+		AppendOtlpAttributes(sb, pt.attributes)
+		sb.Append(#","startTimeUnixNano":"#)
+	} else {
+		sb.Append(#""startTimeUnixNano":"#)
+	}
+	AppendJsonInt64String(sb, pt.startTimeUnixNanos)
+	sb.Append(#","timeUnixNano":"#)
+	AppendJsonInt64String(sb, pt.timeUnixNanos)
+	sb.Append(#","count":"#)
+	AppendJsonInt64String(sb, pt.count)
+	sb.Append(#","sum":"#)
+	AppendJsonF64(sb, pt.sum)
+	sb.Append(#","bucketCounts":["#)
+	var bi = 0
+	for bi < pt.bucketCounts.Len() {
+		if bi > 0 {
+			sb.AppendByte(b',')
+		}
+		AppendJsonInt64String(sb, pt.bucketCounts[bi])
+		bi += 1
+	}
+	sb.Append(#"],"explicitBounds":["#)
+	var ei = 0
+	for ei < pt.explicitBounds.Len() {
+		if ei > 0 {
+			sb.AppendByte(b',')
+		}
+		AppendJsonF64(sb, pt.explicitBounds[ei])
+		ei += 1
+	}
+	sb.AppendByte(b']')
+	if pt.hasMinMax {
+		sb.Append(#","min":"#)
+		AppendJsonF64(sb, pt.min)
+		sb.Append(#","max":"#)
+		AppendJsonF64(sb, pt.max)
+	}
+	sb.AppendByte(b'}')
+}
+
+fun AppendOtlpMetric(sb: StringBuilder, m: Metric) {
+	sb.Append(#"{"name":"#)
+	AppendJsonStr(sb, m.name)
+	if m.description.Len() > 0 {
+		sb.Append(#","description":"#)
+		AppendJsonStr(sb, m.description)
+	}
+	if m.unit.Len() > 0 {
+		sb.Append(#","unit":"#)
+		AppendJsonStr(sb, m.unit)
+	}
+	match m.data {
+		.Sum(sd) => {
+			sb.Append(#","sum":{"dataPoints":["#)
+			var i = 0
+			for i < sd.dataPoints.Len() {
+				if i > 0 {
+					sb.AppendByte(b',')
+				}
+				AppendOtlpNumberDataPoint(sb, sd.dataPoints[i])
+				i += 1
+			}
+			sb.Append(#"],"aggregationTemporality":"#)
+			sb.AppendI64(OTLP_AGGREGATION_TEMPORALITY_CUMULATIVE)
+			sb.Append(if sd.isMonotonic {
+				#","isMonotonic":true}"#
+			} else {
+				#","isMonotonic":false}"#
+			})
+		}
+		.Gauge(pts) => {
+			sb.Append(#","gauge":{"dataPoints":["#)
+			var i = 0
+			for i < pts.Len() {
+				if i > 0 {
+					sb.AppendByte(b',')
+				}
+				AppendOtlpNumberDataPoint(sb, pts[i])
+				i += 1
+			}
+			sb.Append("]}")
+		}
+		.Histogram(pts) => {
+			sb.Append(#","histogram":{"dataPoints":["#)
+			var i = 0
+			for i < pts.Len() {
+				if i > 0 {
+					sb.AppendByte(b',')
+				}
+				AppendOtlpHistogramDataPoint(sb, pts[i])
+				i += 1
+			}
+			sb.Append(#"],"aggregationTemporality":"#)
+			sb.AppendI64(OTLP_AGGREGATION_TEMPORALITY_CUMULATIVE)
+			sb.AppendByte(b'}')
+		}
+	}
+	sb.AppendByte(b'}')
+}
+
+fun AppendOtlpResourceMetrics(sb: StringBuilder, rm: ResourceMetrics) {
+	sb.Append(#"{"resource":"#)
+	AppendOtlpResource(sb, rm.resource)
+	sb.Append(#","scopeMetrics":["#)
+	var si = 0
+	for si < rm.scopeMetrics.Len() {
+		if si > 0 {
+			sb.AppendByte(b',')
+		}
+		let sm = rm.scopeMetrics[si]
+		sb.Append(#"{"scope":"#)
+		AppendOtlpScope(sb, sm.scope)
+		sb.Append(#","metrics":["#)
+		var mi = 0
+		for mi < sm.metrics.Len() {
+			if mi > 0 {
+				sb.AppendByte(b',')
+			}
+			AppendOtlpMetric(sb, sm.metrics[mi])
+			mi += 1
+		}
+		sb.Append("]}")
+		si += 1
+	}
+	sb.Append("]}")
+}
+
+/// Appends an OTLP/HTTP JSON v1.3 `ExportMetricsServiceRequest` payload for `rm` into `sb`
+/// without clearing `sb` first.
+pub fun EncodeMetricsJsonToBuilder(rm: ResourceMetrics, sb: StringBuilder) {
+	sb.Append(#"{"resourceMetrics":["#)
+	AppendOtlpResourceMetrics(sb, rm)
+	sb.Append("]}")
+}
+
+/// Appends an OTLP/HTTP JSON v1.3 `ExportMetricsServiceRequest` payload for `rms` into `sb`
+/// without clearing `sb` first.
+pub fun EncodeResourceMetricsListJsonToBuilder(rms: List[ResourceMetrics], sb: StringBuilder) {
+	sb.Append(#"{"resourceMetrics":["#)
+	var i = 0
+	for i < rms.Len() {
+		if i > 0 {
+			sb.AppendByte(b',')
+		}
+		AppendOtlpResourceMetrics(sb, rms[i])
+		i += 1
+	}
+	sb.Append("]}")
+}
+
+/// Encodes a single `ResourceMetrics` snapshot into an OTLP/HTTP JSON v1.3
+/// `ExportMetricsServiceRequest` payload (`{"resourceMetrics":[...]}`).
+pub fun EncodeMetricsJson(rm: ResourceMetrics) -> String {
+	let sb = StringBuilder.WithCapacity(1024)
+	EncodeMetricsJsonToBuilder(rm, sb)
+	sb.Build()
+}
+
+/// Encodes multiple `ResourceMetrics` batches into an OTLP/HTTP JSON v1.3
+/// `ExportMetricsServiceRequest` payload.
+pub fun EncodeResourceMetricsListJson(rms: List[ResourceMetrics]) -> String {
+	let cap = if rms.Len() > 0 { rms.Len() * 1024 } else { 32 }
+	let sb = StringBuilder.WithCapacity(cap)
+	EncodeResourceMetricsListJsonToBuilder(rms, sb)
+	sb.Build()
+}
